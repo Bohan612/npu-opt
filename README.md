@@ -1,5 +1,7 @@
 # `npu-opt` — Dual-Architecture MLIR Compiler for GPGPU & Custom NPU
 
+![npu-opt castle and dragon banner](assets/castle-dragon-banner.png)
+
 `npu-opt` is an out-of-tree MLIR compiler driver that lowers high-level `linalg` / `memref` matrix multiplication workloads—including PyTorch/Torch-MLIR models and fused epilogue operations such as bias addition and ReLU—into two parallel hardware execution models: a standard SIMT GPGPU backend and a custom spatial NPU backend.
 
 Maintaining these pipelines side-by-side allows the GPGPU pipeline to serve as an executable golden reference for numerical correctness and structural verification, while the NPU pipeline maps the exact same frontend math to custom silicon memory hierarchies, fused epilogues, and systolic / vector execution units.
