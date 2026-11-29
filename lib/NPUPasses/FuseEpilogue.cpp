@@ -95,7 +95,18 @@ struct FuseEpiloguePass
     Value c0 = arith::ConstantIndexOp::create(rewriter, loc, 0);
     Value c1 = arith::ConstantIndexOp::create(rewriter, loc, 1);
     Value c16 = arith::ConstantIndexOp::create(rewriter, loc, 16);
-    Value c128 = arith::ConstantIndexOp::create(rewriter, loc, 128);
+
+    Value dimM = memref::DimOp::create(rewriter, loc, A, c0);
+    Value dimK = memref::DimOp::create(rewriter, loc, A, c1);
+    Value dimN = memref::DimOp::create(rewriter, loc, B, c1);
+
+    auto metaA = memref::ExtractStridedMetadataOp::create(rewriter, loc, A);
+    auto metaB = memref::ExtractStridedMetadataOp::create(rewriter, loc, B);
+    auto metaC = memref::ExtractStridedMetadataOp::create(rewriter, loc, C);
+
+    Value strideA = metaA.getStrides()[0];
+    Value strideB = metaB.getStrides()[0];
+    Value strideC = metaC.getStrides()[0];
 
     Value zeroF16 = arith::ConstantFloatOp::create(
         rewriter, loc, cast<FloatType>(f16Ty),
@@ -105,25 +116,29 @@ struct FuseEpiloguePass
     auto attr1 = rewriter.getIndexAttr(1);
     auto attr16 = rewriter.getIndexAttr(16);
 
-    auto loopI = scf::ForOp::create(rewriter, loc, c0, c128, c16, ValueRange{});
+    auto loopI = scf::ForOp::create(rewriter, loc, c0, dimM, c16, ValueRange{});
     rewriter.setInsertionPointToStart(loopI.getBody());
 
-    auto loopJ = scf::ForOp::create(rewriter, loc, c0, c128, c16, ValueRange{});
+    auto loopJ = scf::ForOp::create(rewriter, loc, c0, dimN, c16, ValueRange{});
     rewriter.setInsertionPointToStart(loopJ.getBody());
 
     Value i = loopI.getInductionVar();
     Value j = loopJ.getInductionVar();
+    Value remM = arith::SubIOp::create(rewriter, loc, dimM, i);
+    Value sizeI = arith::MinSIOp::create(rewriter, loc, c16, remM);
+    Value remN = arith::SubIOp::create(rewriter, loc, dimN, j);
+    Value sizeJ = arith::MinSIOp::create(rewriter, loc, c16, remN);
 
     auto subBias = memref::SubViewOp::create(
         rewriter, loc, bias, ArrayRef<OpFoldResult>{j},
-        ArrayRef<OpFoldResult>{attr16}, ArrayRef<OpFoldResult>{attr1});
+        ArrayRef<OpFoldResult>{sizeJ}, ArrayRef<OpFoldResult>{attr1});
     Value tokBias = npu::DMALoad2DOp::create(
-                        rewriter, loc, tokenTy, subBias, sramBias, c1, c16, c1)
+                        rewriter, loc, tokenTy, subBias, sramBias, c1, sizeJ, c1)
                         .getToken();
 
     auto subC = memref::SubViewOp::create(
         rewriter, loc, C, ArrayRef<OpFoldResult>{i, j},
-        ArrayRef<OpFoldResult>{attr16, attr16},
+        ArrayRef<OpFoldResult>{sizeI, sizeJ},
         ArrayRef<OpFoldResult>{attr1, attr1});
 
     // Zero sramC tile for this (i, j) output block.
@@ -144,30 +159,34 @@ struct FuseEpiloguePass
                                        attr16, attr1);
     Value bank0B = getPingPongBankView(rewriter, loc, pingPongB, c0, attr0,
                                        attr16, attr1);
+    Value remK_init = arith::SubIOp::create(rewriter, loc, dimK, c0);
+    Value sizeK_init = arith::MinSIOp::create(rewriter, loc, c16, remK_init);
     auto subA0 = memref::SubViewOp::create(
         rewriter, loc, A, ArrayRef<OpFoldResult>{i, attr0},
-        ArrayRef<OpFoldResult>{attr16, attr16},
+        ArrayRef<OpFoldResult>{sizeI, sizeJ},
         ArrayRef<OpFoldResult>{attr1, attr1});
     auto subB0 = memref::SubViewOp::create(
         rewriter, loc, B, ArrayRef<OpFoldResult>{attr0, j},
-        ArrayRef<OpFoldResult>{attr16, attr16},
+        ArrayRef<OpFoldResult>{sizeI, sizeJ},
         ArrayRef<OpFoldResult>{attr1, attr1});
 
     Value tokInitA = npu::DMALoad2DOp::create(
-                         rewriter, loc, tokenTy, subA0, bank0A, c16, c16, c128)
+                         rewriter, loc, tokenTy, subA0, bank0A, sizeI, sizeK_init, strideA)
                          .getToken();
     Value tokInitB = npu::DMALoad2DOp::create(
-                         rewriter, loc, tokenTy, subB0, bank0B, c16, c16, c128)
+                         rewriter, loc, tokenTy, subB0, bank0B, sizeK_init, sizeJ, strideB)
                          .getToken();
     npu::DMAWaitOp::create(rewriter, loc, tokInitA);
     npu::DMAWaitOp::create(rewriter, loc, tokInitB);
 
-    // Steady-state loop over nextK = 16..112: overlap next tile DMA load
+    // Steady-state loop over nextK = 16..dimK: overlap next tile DMA load
     // with current bank's matmul compute.
-    auto loopK = scf::ForOp::create(rewriter, loc, c16, c128, c16,
+    auto loopK = scf::ForOp::create(rewriter, loc, c16, dimK, c16,
                                     ValueRange{c0});
     rewriter.setInsertionPointToStart(loopK.getBody());
     Value nextK = loopK.getInductionVar();
+    Value remK = arith::SubIOp::create(rewriter, loc, dimK, nextK);
+    Value sizeK = arith::MinSIOp::create(rewriter, loc, c16, remK);
     Value curBank = loopK.getRegionIterArg(0);
     Value nextBank = arith::SubIOp::create(rewriter, loc, c1, curBank);
 
@@ -177,20 +196,20 @@ struct FuseEpiloguePass
                                           attr0, attr16, attr1);
     auto subANext = memref::SubViewOp::create(
         rewriter, loc, A, ArrayRef<OpFoldResult>{i, OpFoldResult(nextK)},
-        ArrayRef<OpFoldResult>{attr16, attr16},
+        ArrayRef<OpFoldResult>{sizeI, sizeJ},
         ArrayRef<OpFoldResult>{attr1, attr1});
     auto subBNext = memref::SubViewOp::create(
         rewriter, loc, B, ArrayRef<OpFoldResult>{OpFoldResult(nextK), j},
-        ArrayRef<OpFoldResult>{attr16, attr16},
+        ArrayRef<OpFoldResult>{sizeI, sizeJ},
         ArrayRef<OpFoldResult>{attr1, attr1});
 
     Value tokNextA =
         npu::DMALoad2DOp::create(rewriter, loc, tokenTy, subANext, nextBankA,
-                                 c16, c16, c128)
+                                 sizeI, sizeK, strideA)
             .getToken();
     Value tokNextB =
         npu::DMALoad2DOp::create(rewriter, loc, tokenTy, subBNext, nextBankB,
-                                 c16, c16, c128)
+                                 sizeK, sizeJ, strideB)
             .getToken();
 
     Value curBankA = getPingPongBankView(rewriter, loc, pingPongA, curBank,
@@ -209,7 +228,7 @@ struct FuseEpiloguePass
 
     rewriter.setInsertionPointAfter(loopK);
 
-    // Epilogue: compute final tile (k = 112) sitting in finalBank.
+    // Epilogue: compute final tile sitting in finalBank.
     Value finalBank = loopK.getResult(0);
     Value finalBankA = getPingPongBankView(rewriter, loc, pingPongA, finalBank,
                                            attr0, attr16, attr1);
@@ -232,7 +251,7 @@ struct FuseEpiloguePass
       npu::VecReluOp::create(rewriter, loc, sramC);
 
     Value tokStore = npu::DMAStore2DOp::create(
-                         rewriter, loc, tokenTy, sramC, subC, c16, c16, c128)
+                         rewriter, loc, tokenTy, sramC, subC, sizeI, sizeJ, strideC)
                          .getToken();
     npu::DMAWaitOp::create(rewriter, loc, tokStore);
 

@@ -7,6 +7,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Pass/Pass.h"
 
 using namespace mlir;
@@ -186,44 +187,40 @@ struct DMAWaitToLLVMPattern : public ConvertOpToLLVMPattern<npu::DMAWaitOp> {
 
 struct MMAToLLVMPattern : public ConvertOpToLLVMPattern<npu::MMAOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
-
-  LogicalResult
-  matchAndRewrite(npu::MMAOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    Location loc = op.getLoc();
+  LogicalResult matchAndRewrite(npu::MMAOp op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
     auto module = op->getParentOfType<ModuleOp>();
-    Type vecType = typeConverter->convertType(op.getResult().getType());
-    if (!vecType)
-      return failure();
+    auto vecType = typeConverter->convertType(op.getResult().getType());
+    auto voidTy = LLVM::LLVMVoidType::get(rewriter.getContext());
+    auto ptrTy = LLVM::LLVMPointerType::get(rewriter.getContext(), 0);
 
-    auto voidType = LLVM::LLVMVoidType::get(rewriter.getContext());
-    auto flatPtrTy = LLVM::LLVMPointerType::get(rewriter.getContext(), 0);
-    auto one = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(),
-                                        rewriter.getI64IntegerAttr(1));
-
-    auto spillToFlatPtr = [&](Value val) -> Value {
-      auto alloca = LLVM::AllocaOp::create(rewriter, loc, flatPtrTy, vecType, one);
-      LLVM::StoreOp::create(rewriter, loc, val, alloca);
-      return toDefaultAddrSpacePtr(rewriter, loc, alloca);
+    auto getGlobal = [&](StringRef name) {
+      if (auto g = module.lookupSymbol<LLVM::GlobalOp>(name)) return g;
+      OpBuilder::InsertionGuard g(rewriter);
+      rewriter.setInsertionPointToStart(module.getBody());
+      return LLVM::GlobalOp::create(rewriter, loc, vecType, false, LLVM::Linkage::Internal, name, Attribute{}, 32);
     };
+    auto gA = getGlobal("__mma_A");
+    auto gB = getGlobal("__mma_B");
+    auto gC = getGlobal("__mma_C");
+    auto gOut = getGlobal("__mma_Out");
 
-    Value aPtr = spillToFlatPtr(adaptor.getOperands()[0]);
-    Value bPtr = spillToFlatPtr(adaptor.getOperands()[1]);
-    Value cPtr = spillToFlatPtr(adaptor.getAcc());
-    auto outAlloca = LLVM::AllocaOp::create(rewriter, loc, flatPtrTy, vecType, one);
-    Value outPtr = toDefaultAddrSpacePtr(rewriter, loc, outAlloca);
+    auto getPtr = [&](LLVM::GlobalOp g) {
+      return toDefaultAddrSpacePtr(rewriter, loc, LLVM::AddressOfOp::create(rewriter, loc, g));
+    };
+    Value pA = getPtr(gA), pB = getPtr(gB), pC = getPtr(gC), pOut = getPtr(gOut);
 
-    auto fn = getOrInsertRuntimeFn(
-        module, rewriter, "npu_cube_mma", voidType,
-        {flatPtrTy, flatPtrTy, flatPtrTy, flatPtrTy});
-    LLVM::CallOp::create(rewriter, loc, fn, ValueRange{aPtr, bPtr, cPtr, outPtr});
+    LLVM::StoreOp::create(rewriter, loc, adaptor.getOperands()[0], pA);
+    LLVM::StoreOp::create(rewriter, loc, adaptor.getOperands()[1], pB);
+    LLVM::StoreOp::create(rewriter, loc, adaptor.getAcc(), pC);
 
-    Value outVal = LLVM::LoadOp::create(rewriter, loc, vecType, outAlloca);
-    rewriter.replaceOp(op, outVal);
+    auto fn = getOrInsertRuntimeFn(module, rewriter, "npu_cube_mma", voidTy, {ptrTy, ptrTy, ptrTy, ptrTy});
+    LLVM::CallOp::create(rewriter, loc, fn, ValueRange{pA, pB, pC, pOut});
+
+    rewriter.replaceOp(op, LLVM::LoadOp::create(rewriter, loc, vecType, pOut));
     return success();
   }
 };
-
 struct NPUVecAddToLLVMPattern : public ConvertOpToLLVMPattern<npu::VecAddOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -328,6 +325,63 @@ struct LinalgMatmulToLLVMPattern : public ConvertOpToLLVMPattern<linalg::MatmulO
   }
 };
 
+struct SRAMAllocToMallocPattern : public ConvertOpToLLVMPattern<memref::AllocOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(memref::AllocOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    MemRefType memrefTy = op.getType();
+    if (!memrefTy.hasStaticShape())
+      return failure();
+
+    Location loc = op.getLoc();
+    auto module = op->getParentOfType<ModuleOp>();
+    auto i64Ty = rewriter.getI64Type();
+    auto flatPtrTy = LLVM::LLVMPointerType::get(rewriter.getContext(), 0);
+
+    unsigned memSpace = 0;
+    if (auto intAttr = dyn_cast_or_null<IntegerAttr>(memrefTy.getMemorySpace()))
+      memSpace = static_cast<unsigned>(intAttr.getInt());
+    auto targetPtrTy = LLVM::LLVMPointerType::get(rewriter.getContext(), memSpace);
+
+    int64_t numElems = memrefTy.getNumElements();
+    int64_t elemBytes = std::max<int64_t>(1, memrefTy.getElementTypeBitWidth() / 8);
+    int64_t totalBytes = numElems * elemBytes;
+
+    Value bytesVal = LLVM::ConstantOp::create(
+        rewriter, loc, i64Ty, rewriter.getI64IntegerAttr(totalBytes));
+    auto mallocFn = getOrInsertRuntimeFn(module, rewriter, "malloc", flatPtrTy, {i64Ty});
+    Value rawFlatPtr = LLVM::CallOp::create(rewriter, loc, mallocFn, ValueRange{bytesVal})
+                           .getResult();
+    Value typedPtr = (memSpace == 0)
+                         ? rawFlatPtr
+                         : LLVM::AddrSpaceCastOp::create(rewriter, loc, targetPtrTy, rawFlatPtr);
+
+    auto structTy = typeConverter->convertType(memrefTy);
+    if (!structTy)
+      return failure();
+
+    SmallVector<int64_t> strides(memrefTy.getRank(), 1);
+    for (int i = static_cast<int>(memrefTy.getRank()) - 2; i >= 0; --i)
+      strides[i] = strides[i + 1] * memrefTy.getDimSize(i + 1);
+
+    Value undefStruct = LLVM::UndefOp::create(rewriter, loc, structTy);
+    MemRefDescriptor desc(undefStruct);
+    desc.setAllocatedPtr(rewriter, loc, typedPtr);
+    desc.setAlignedPtr(rewriter, loc, typedPtr);
+    desc.setConstantOffset(rewriter, loc, 0);
+
+    for (unsigned dim = 0; dim < memrefTy.getRank(); ++dim) {
+      desc.setConstantSize(rewriter, loc, dim, memrefTy.getDimSize(dim));
+      desc.setConstantStride(rewriter, loc, dim, strides[dim]);
+    }
+
+    rewriter.replaceOp(op, Value(desc));
+    return success();
+  }
+};
+
 struct ConvertNPUToLLVMPass
     : public PassWrapper<ConvertNPUToLLVMPass, OperationPass<ModuleOp>> {
 public:
@@ -359,7 +413,8 @@ public:
     patterns.add<DMALoadToLLVMPattern, DMALoad2DToLLVMPattern,
                  DMAStore2DToLLVMPattern, DMAWaitToLLVMPattern,
                  MMAToLLVMPattern, NPUVecAddToLLVMPattern,
-                 NPUVecReluToLLVMPattern, LinalgMatmulToLLVMPattern>(typeConverter);
+                 NPUVecReluToLLVMPattern, LinalgMatmulToLLVMPattern,
+                 SRAMAllocToMallocPattern>(typeConverter);
 
     if (failed(applyPartialConversion(module, target, std::move(patterns))))
       signalPassFailure();
