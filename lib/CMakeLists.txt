@@ -1,11 +1,13 @@
 add_library(NPUPasses STATIC
   NPUPasses/VectorizeMatmul.cpp
+  NPUPasses/LowerLinalgFillTranspose.cpp
   NPUPasses/ConvertToNPUDialect.cpp
   NPUPasses/ConvertNPUToLLVM.cpp
   NPUPasses/LowerDMAToLLVM.cpp
   NPUPasses/PingPongDMAPipelining.cpp
   NPUPasses/TileMatmul.cpp
   NPUPasses/FuseEpilogue.cpp
+  NPUPasses/ConvertF32ToF16.cpp
 )
 
 llvm_update_compile_flags(NPUPasses)

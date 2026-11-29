@@ -46,16 +46,20 @@
 // NPU Pass Declarations
 namespace mlir::npu {
   void registerFuseEpiloguePass();
+  void registerConvertF32ToF16Pass();
   std::unique_ptr<mlir::Pass> createFuseEpiloguePass();
+  std::unique_ptr<mlir::Pass> createConvertF32ToF16Pass();
   std::unique_ptr<mlir::Pass> createTileMatmulPass();
   std::unique_ptr<mlir::Pass> createPingPongDMAPipeliningPass();
   std::unique_ptr<mlir::Pass> createVectorizeMatmulPass(bool);
+  std::unique_ptr<mlir::Pass> createLowerLinalgFillTransposePass();
   std::unique_ptr<mlir::Pass> createConvertToNPUDialectPass();
   std::unique_ptr<mlir::Pass> createConvertNPUToLLVMPass();
   void registerTileMatmulPass();
   void registerVectorizeMatmulPass();
   void registerPingPongDMAPipeliningPass();
   void registerLowerDMAToLLVMPass();
+  void registerLowerLinalgFillTransposePass();
   void registerConvertToNPUDialectPass();
   void registerConvertNPUToLLVMPass();
 }
@@ -65,11 +69,13 @@ static void registerNPUMatmulPipeline() {
       "npu-compile-pipeline",
       "End-to-end NPU compilation pipeline (Linalg -> SRAM Ping-Pong DMA -> NPU Dialect -> LLVM)",
       [](mlir::OpPassManager &pm) {
+        pm.addPass(mlir::npu::createConvertF32ToF16Pass());
         pm.addNestedPass<mlir::func::FuncOp>(mlir::npu::createFuseEpiloguePass());
         pm.addNestedPass<mlir::func::FuncOp>(mlir::npu::createPingPongDMAPipeliningPass());
         pm.addNestedPass<mlir::func::FuncOp>(mlir::npu::createVectorizeMatmulPass(false));
         pm.addPass(mlir::createCanonicalizerPass());
         pm.addPass(mlir::createCSEPass());
+        pm.addNestedPass<mlir::func::FuncOp>(mlir::npu::createLowerLinalgFillTransposePass());
         pm.addNestedPass<mlir::func::FuncOp>(mlir::npu::createConvertToNPUDialectPass());
         pm.addPass(mlir::memref::createExpandStridedMetadataPass());
         pm.addPass(mlir::createLowerAffinePass());
@@ -155,6 +161,7 @@ int main(int argc, char **argv) {
       "convert-linalg-to-loops", "Lower Linalg ops to SCF loops",
       [](mlir::OpPassManager &pm) { pm.addPass(mlir::createConvertLinalgToLoopsPass()); });
   mlir::npu::registerFuseEpiloguePass();
+  mlir::npu::registerConvertF32ToF16Pass();
   mlir::npu::registerTileMatmulPass();
   mlir::npu::registerVectorizeMatmulPass();
   mlir::npu::registerPingPongDMAPipeliningPass();
