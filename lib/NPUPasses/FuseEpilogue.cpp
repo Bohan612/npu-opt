@@ -62,11 +62,23 @@ struct FuseEpiloguePass
       if (gen == biasOp || gen.getNumDpsInputs() != 1)
         return;
       bool hasMax = false;
+      bool hasCmp = false;
+      bool hasSelect = false;
       gen.getBody()->walk([&](Operation *inner) {
         if (isa<arith::MaximumFOp, arith::MaxNumFOp>(inner))
           hasMax = true;
+        if (auto cmp = dyn_cast<arith::CmpFOp>(inner)) {
+          auto pred = cmp.getPredicate();
+          if (pred == arith::CmpFPredicate::UGT ||
+              pred == arith::CmpFPredicate::OGT ||
+              pred == arith::CmpFPredicate::UGE ||
+              pred == arith::CmpFPredicate::OGE)
+            hasCmp = true;
+        }
+        if (isa<arith::SelectOp>(inner))
+          hasSelect = true;
       });
-      if (hasMax)
+      if (hasMax || (hasCmp && hasSelect))
         reluOp = gen;
     });
 
