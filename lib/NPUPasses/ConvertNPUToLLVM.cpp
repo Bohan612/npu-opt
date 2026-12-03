@@ -346,7 +346,7 @@ struct SRAMAllocToMallocPattern : public ConvertOpToLLVMPattern<memref::AllocOp>
     auto targetPtrTy = LLVM::LLVMPointerType::get(rewriter.getContext(), memSpace);
 
     int64_t numElems = memrefTy.getNumElements();
-    int64_t elemBytes = std::max<int64_t>(1, memrefTy.getElementTypeBitWidth() / 8);
+    int64_t elemBytes = std::max<int64_t>(1, static_cast<int64_t>(mlir::DataLayout::closest(op).getTypeSizeInBits(memrefTy.getElementType())) / 8);
     int64_t totalBytes = numElems * elemBytes;
 
     Value bytesVal = LLVM::ConstantOp::create(
