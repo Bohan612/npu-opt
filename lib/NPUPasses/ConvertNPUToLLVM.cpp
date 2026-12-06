@@ -383,6 +383,18 @@ struct SRAMAllocToMallocPattern : public ConvertOpToLLVMPattern<memref::AllocOp>
 };
 
 
+
+
+
+
+
+
+
+
+
+
+
+
 struct VpuZeroToLLVMPattern : public ConvertOpToLLVMPattern<npu::VpuZeroOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
   LogicalResult matchAndRewrite(npu::VpuZeroOp op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
@@ -436,6 +448,59 @@ struct VpuMacToLLVMPattern : public ConvertOpToLLVMPattern<npu::VpuMacOp> {
     return success();
   }
 };
+
+struct MemRefDMAStartToLLVMPattern : public ConvertOpToLLVMPattern<memref::DmaStartOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  LogicalResult matchAndRewrite(memref::DmaStartOp op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto module = op->getParentOfType<ModuleOp>();
+    auto i64Type = rewriter.getI64Type();
+    auto flatPtrTy = LLVM::LLVMPointerType::get(rewriter.getContext(), 0);
+
+    Value convSrc = rewriter.getRemappedValue(op.getSrc());
+    Value convDst = rewriter.getRemappedValue(op.getDst());
+    Value convNum = rewriter.getRemappedValue(op.getNumElements());
+
+    MemRefDescriptor srcDesc(convSrc);
+    MemRefDescriptor dstDesc(convDst);
+    auto srcMemRefType = cast<MemRefType>(op.getSrc().getType());
+    auto dstMemRefType = cast<MemRefType>(op.getDst().getType());
+    Type srcElemTy = typeConverter->convertType(srcMemRefType.getElementType());
+    Type dstElemTy = typeConverter->convertType(dstMemRefType.getElementType());
+
+    Value srcPtr = toDefaultAddrSpacePtr(rewriter, loc,
+        LLVM::GEPOp::create(rewriter, loc, srcDesc.alignedPtr(rewriter, loc).getType(),
+                            srcElemTy, srcDesc.alignedPtr(rewriter, loc), ValueRange{srcDesc.offset(rewriter, loc)}));
+    Value dstPtr = toDefaultAddrSpacePtr(rewriter, loc,
+        LLVM::GEPOp::create(rewriter, loc, dstDesc.alignedPtr(rewriter, loc).getType(),
+                            dstElemTy, dstDesc.alignedPtr(rewriter, loc), ValueRange{dstDesc.offset(rewriter, loc)}));
+
+    int64_t numBytes = srcMemRefType.getElementTypeBitWidth() / 8;
+    Value bytesVal = LLVM::ConstantOp::create(rewriter, loc, i64Type, rewriter.getI64IntegerAttr(numBytes));
+    Value totalBytes = rewriter.create<LLVM::MulOp>(loc, convNum, bytesVal);
+
+    auto fn = getOrInsertRuntimeFn(module, rewriter, "npu_dma_push", i64Type, {flatPtrTy, flatPtrTy, i64Type});
+    LLVM::CallOp::create(rewriter, loc, fn, ValueRange{srcPtr, dstPtr, totalBytes});
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+struct MemRefDMAWaitToLLVMPattern : public ConvertOpToLLVMPattern<memref::DmaWaitOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  LogicalResult matchAndRewrite(memref::DmaWaitOp op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto module = op->getParentOfType<ModuleOp>();
+    auto voidType = LLVM::LLVMVoidType::get(rewriter.getContext());
+    auto i64Type = rewriter.getI64Type();
+    auto fn = getOrInsertRuntimeFn(module, rewriter, "npu_dma_wait", voidType, {i64Type});
+    
+    Value tagVal = LLVM::ConstantOp::create(rewriter, loc, i64Type, rewriter.getI64IntegerAttr(0));
+    LLVM::CallOp::create(rewriter, loc, fn, ValueRange{tagVal});
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
 struct ConvertNPUToLLVMPass
     : public PassWrapper<ConvertNPUToLLVMPass, OperationPass<ModuleOp>> {
 public:
@@ -464,11 +529,7 @@ public:
     target.addIllegalDialect<npu::NPUDialect>();
 
     RewritePatternSet patterns(ctx);
-    patterns.add<VpuZeroToLLVMPattern, VpuMacToLLVMPattern, DMALoadToLLVMPattern, DMALoad2DToLLVMPattern,
-                 DMAStore2DToLLVMPattern, DMAWaitToLLVMPattern,
-                 MMAToLLVMPattern, NPUVecAddToLLVMPattern,
-                 NPUVecReluToLLVMPattern, LinalgMatmulToLLVMPattern,
-                 SRAMAllocToMallocPattern>(typeConverter);
+    patterns.add<MemRefDMAStartToLLVMPattern, MemRefDMAWaitToLLVMPattern, VpuZeroToLLVMPattern, VpuMacToLLVMPattern, DMALoadToLLVMPattern, DMALoad2DToLLVMPattern, DMAStore2DToLLVMPattern, DMAWaitToLLVMPattern, MMAToLLVMPattern, NPUVecAddToLLVMPattern, NPUVecReluToLLVMPattern, LinalgMatmulToLLVMPattern, SRAMAllocToMallocPattern>(typeConverter);
 
     if (failed(applyPartialConversion(module, target, std::move(patterns))))
       signalPassFailure();

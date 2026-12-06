@@ -26,23 +26,39 @@ struct LowerTiledDepthwiseToVPUPattern : public OpRewritePattern<linalg::Depthwi
     }
 
     Location loc = op.getLoc();
+    
+    auto copyToSRAM = [&](Value ddrVal, MemRefType ddrType) -> Value {
+      auto sramType = MemRefType::get(ddrType.getShape(), ddrType.getElementType(), 
+                                      MemRefLayoutAttrInterface{}, rewriter.getI32IntegerAttr(1));
+      Value sramAlloc = rewriter.create<memref::AllocOp>(loc, sramType);
+      rewriter.create<memref::CopyOp>(loc, ddrVal, sramAlloc);
+      return sramAlloc;
+    };
+
+    Value sramInput = copyToSRAM(op.getDpsInputOperand(0)->get(), inputType);
+    Value sramFilter = copyToSRAM(op.getDpsInputOperand(1)->get(), filterType);
+    
+    auto outputType = cast<MemRefType>(op.getDpsInitOperand(0)->get().getType());
+    auto sramOutputType = MemRefType::get(outputType.getShape(), outputType.getElementType(), 
+                                          MemRefLayoutAttrInterface{}, rewriter.getI32IntegerAttr(1));
+    Value sramOutputAlloc = rewriter.create<memref::AllocOp>(loc, sramOutputType);
+    rewriter.create<memref::CopyOp>(loc, op.getDpsInitOperand(0)->get(), sramOutputAlloc);
+
     auto collapseTo1D = [&](Value val, ArrayRef<int64_t> currentShape) -> Value {
       SmallVector<ReassociationIndices> reassociation(1);
       for (size_t i = 0; i < currentShape.size(); ++i) reassociation[0].push_back(i);
-      
-      auto elementType = cast<MemRefType>(val.getType()).getElementType();
-      // Define a layout with stride 1 and a dynamic offset (?)
-      auto layout = StridedLayoutAttr::get(rewriter.getContext(), ShapedType::kDynamic, {1});
-      auto flatType = MemRefType::get({16}, elementType, layout);
-      
+      // Clean, contiguous 1D SRAM type; no dynamic offset needed.
+      auto flatType = MemRefType::get({16}, cast<MemRefType>(val.getType()).getElementType(), MemRefLayoutAttrInterface{}, rewriter.getI32IntegerAttr(1));
       return rewriter.create<memref::CollapseShapeOp>(loc, flatType, val, reassociation);
     };
 
-    Value flatInput = collapseTo1D(op.getDpsInputOperand(0)->get(), inputType.getShape());
-    Value flatFilter = collapseTo1D(op.getDpsInputOperand(1)->get(), filterType.getShape());
-    Value flatOutput = collapseTo1D(op.getDpsInitOperand(0)->get(), cast<MemRefType>(op.getDpsInitOperand(0)->get().getType()).getShape());
+    Value flatInput = collapseTo1D(sramInput, inputType.getShape());
+    Value flatFilter = collapseTo1D(sramFilter, filterType.getShape());
+    Value flatOutput = collapseTo1D(sramOutputAlloc, outputType.getShape());
 
     rewriter.create<npu::VpuMacOp>(loc, flatOutput, flatInput, flatFilter, rewriter.getI64IntegerAttr(16));
+    
+    rewriter.create<memref::CopyOp>(loc, sramOutputAlloc, op.getDpsInitOperand(0)->get());
     rewriter.eraseOp(op);
     return success();
   }
@@ -53,17 +69,14 @@ struct TileDepthwisePattern : public OpRewritePattern<linalg::DepthwiseConv2DNhw
   LogicalResult matchAndRewrite(linalg::DepthwiseConv2DNhwcHwcOp op, PatternRewriter &rewriter) const override {
     if (op->hasAttr("tiled")) return failure();
     scf::SCFTilingOptions options;
-    
     SmallVector<OpFoldResult> tileSizes = {
         rewriter.getIndexAttr(1), rewriter.getIndexAttr(1),
         rewriter.getIndexAttr(1), rewriter.getIndexAttr(16),
         rewriter.getIndexAttr(1), rewriter.getIndexAttr(1)
     };
     options.setTileSizes(tileSizes);
-    
     FailureOr<scf::SCFTilingResult> result = scf::tileUsingSCF(rewriter, cast<TilingInterface>(op.getOperation()), options);
     if (failed(result)) return failure();
-    
     rewriter.replaceOp(op, result->replacements);
     for (Operation *tiledOp : result->tiledOps)
       tiledOp->setAttr("tiled", rewriter.getUnitAttr());
@@ -83,7 +96,6 @@ struct LowerDepthwiseToVPUPass : public PassWrapper<LowerDepthwiseToVPUPass, Ope
     RewritePatternSet patterns(context);
     patterns.add<TileDepthwisePattern>(context);
     patterns.add<LowerTiledDepthwiseToVPUPattern>(context);
-    
     (void)applyPatternsGreedily(funcOp, std::move(patterns));
   }
 };
@@ -93,6 +105,9 @@ namespace mlir {
 namespace npu {
 std::unique_ptr<OperationPass<func::FuncOp>> createLowerDepthwiseToVPUPass() {
   return std::make_unique<LowerDepthwiseToVPUPass>();
+}
+void registerLowerDepthwiseToVPUPass() {
+  PassRegistration<LowerDepthwiseToVPUPass>();
 }
 } // namespace npu
 } // namespace mlir
