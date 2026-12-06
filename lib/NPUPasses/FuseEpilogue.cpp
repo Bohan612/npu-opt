@@ -89,6 +89,7 @@ struct FuseEpiloguePass
     Value B = matmulOp.getDpsInputOperand(1)->get();
     Value C = matmulOp.getDpsInitOperand(0)->get();
     Value bias = biasOp.getDpsInputOperand(1)->get();
+    Value biasOut = biasOp.getDpsInitOperand(0)->get();
 
     auto f16Ty = rewriter.getF16Type();
     auto tokenTy = npu::TokenType::get(&getContext());
@@ -101,6 +102,7 @@ struct FuseEpiloguePass
 
     Value pingPongA = memref::AllocOp::create(rewriter, loc, pingPongTileType);
     Value pingPongB = memref::AllocOp::create(rewriter, loc, pingPongTileType);
+
     Value sramC = memref::AllocOp::create(rewriter, loc, tileType);
     Value sramBias = memref::AllocOp::create(rewriter, loc, biasSramType);
 
@@ -123,6 +125,22 @@ struct FuseEpiloguePass
     Value zeroF16 = arith::ConstantFloatOp::create(
         rewriter, loc, cast<FloatType>(f16Ty),
         APFloat::getZero(cast<FloatType>(f16Ty).getFloatSemantics()));
+    {
+      OpBuilder::InsertionGuard guard(rewriter);
+      Value c2 = arith::ConstantIndexOp::create(rewriter, loc, 2);
+      auto z0 = scf::ForOp::create(rewriter, loc, c0, c2, c1, ValueRange{});
+      rewriter.setInsertionPointToStart(z0.getBody());
+      auto z1 = scf::ForOp::create(rewriter, loc, c0, c16, c1, ValueRange{});
+      rewriter.setInsertionPointToStart(z1.getBody());
+      auto z2 = scf::ForOp::create(rewriter, loc, c0, c16, c1, ValueRange{});
+      rewriter.setInsertionPointToStart(z2.getBody());
+      Value i0 = z0.getInductionVar();
+      Value i1 = z1.getInductionVar();
+      Value i2 = z2.getInductionVar();
+      SmallVector<Value, 3> idxs = {i0, i1, i2};
+      memref::StoreOp::create(rewriter, loc, zeroF16, pingPongA, idxs);
+      memref::StoreOp::create(rewriter, loc, zeroF16, pingPongB, idxs);
+    }
 
     auto attr0 = rewriter.getIndexAttr(0);
     auto attr1 = rewriter.getIndexAttr(1);
@@ -175,13 +193,15 @@ struct FuseEpiloguePass
     Value sizeK_init = arith::MinSIOp::create(rewriter, loc, c16, remK_init);
     auto subA0 = memref::SubViewOp::create(
         rewriter, loc, A, ArrayRef<OpFoldResult>{i, attr0},
-        ArrayRef<OpFoldResult>{sizeI, sizeJ},
+        ArrayRef<OpFoldResult>{sizeI, OpFoldResult(sizeK_init)},
         ArrayRef<OpFoldResult>{attr1, attr1});
     auto subB0 = memref::SubViewOp::create(
         rewriter, loc, B, ArrayRef<OpFoldResult>{attr0, j},
-        ArrayRef<OpFoldResult>{sizeI, sizeJ},
+        ArrayRef<OpFoldResult>{OpFoldResult(sizeK_init), sizeJ},
         ArrayRef<OpFoldResult>{attr1, attr1});
 
+    rewriter.create<linalg::FillOp>(loc, ValueRange{zeroF16}, ValueRange{bank0A});
+    rewriter.create<linalg::FillOp>(loc, ValueRange{zeroF16}, ValueRange{bank0B});
     Value tokInitA = npu::DMALoad2DOp::create(
                          rewriter, loc, tokenTy, subA0, bank0A, sizeI, sizeK_init, strideA)
                          .getToken();
@@ -208,13 +228,15 @@ struct FuseEpiloguePass
                                           attr0, attr16, attr1);
     auto subANext = memref::SubViewOp::create(
         rewriter, loc, A, ArrayRef<OpFoldResult>{i, OpFoldResult(nextK)},
-        ArrayRef<OpFoldResult>{sizeI, sizeJ},
+        ArrayRef<OpFoldResult>{sizeI, OpFoldResult(sizeK)},
         ArrayRef<OpFoldResult>{attr1, attr1});
     auto subBNext = memref::SubViewOp::create(
         rewriter, loc, B, ArrayRef<OpFoldResult>{OpFoldResult(nextK), j},
-        ArrayRef<OpFoldResult>{sizeI, sizeJ},
+        ArrayRef<OpFoldResult>{OpFoldResult(sizeK), sizeJ},
         ArrayRef<OpFoldResult>{attr1, attr1});
 
+    rewriter.create<linalg::FillOp>(loc, ValueRange{zeroF16}, ValueRange{nextBankA});
+    rewriter.create<linalg::FillOp>(loc, ValueRange{zeroF16}, ValueRange{nextBankB});
     Value tokNextA =
         npu::DMALoad2DOp::create(rewriter, loc, tokenTy, subANext, nextBankA,
                                  sizeI, sizeK, strideA)
@@ -271,6 +293,13 @@ struct FuseEpiloguePass
       rewriter.eraseOp(reluOp);
     rewriter.eraseOp(biasOp);
     rewriter.eraseOp(matmulOp);
+
+    if (biasOut != C) {
+      Operation *biasOutDef = biasOut.getDefiningOp();
+      biasOut.replaceAllUsesWith(C);
+      if (biasOutDef && biasOutDef->use_empty())
+        rewriter.eraseOp(biasOutDef);
+    }
   }
 };
 } // namespace

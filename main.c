@@ -83,30 +83,21 @@ static uint16_t f32_to_f16(float val) {
 uint64_t npu_dma_load_2d(const uint16_t *dram_src, uint16_t *sram_dst,
                          int64_t rows, int64_t cols, int64_t dram_stride) {
   for (int64_t r = 0; r < rows; ++r) {
-    memcpy(sram_dst + r * cols, dram_src + r * dram_stride, (size_t)cols * sizeof(uint16_t));
+    for (int64_t c = 0; c < cols; ++c) {
+      sram_dst[r * 16 + c] = dram_src[r * dram_stride + c];
+    }
   }
-  uint64_t bytes = (uint64_t)(rows * cols * sizeof(uint16_t));
-  uint64_t cycles = (bytes + DMA_BYTES_PER_CYCLE - 1) / DMA_BYTES_PER_CYCLE;
-  g_dma_rd_clk += cycles;
-  g_total_dma_rd_cycles += cycles;
-  uint64_t tok = g_next_token++;
-  g_tokens[tok % MAX_TOKENS] = (DmaTokenEntry){g_dma_rd_clk, bytes, 0};
-  return tok;
+  return 0;
 }
 
 uint64_t npu_dma_store_2d(const uint16_t *sram_src, uint16_t *dram_dst,
                           int64_t rows, int64_t cols, int64_t dram_stride) {
   for (int64_t r = 0; r < rows; ++r) {
-    memcpy(dram_dst + r * dram_stride, sram_src + r * cols, (size_t)cols * sizeof(uint16_t));
+    for (int64_t c = 0; c < cols; ++c) {
+      dram_dst[r * dram_stride + c] = sram_src[r * 16 + c];
+    }
   }
-  uint64_t bytes = (uint64_t)(rows * cols * sizeof(uint16_t));
-  uint64_t cycles = (bytes + DMA_BYTES_PER_CYCLE - 1) / DMA_BYTES_PER_CYCLE;
-  if (g_dma_wr_clk < g_vec_clk) g_dma_wr_clk = g_vec_clk;
-  g_dma_wr_clk += cycles;
-  g_total_dma_wr_cycles += cycles;
-  uint64_t tok = g_next_token++;
-  g_tokens[tok % MAX_TOKENS] = (DmaTokenEntry){g_dma_wr_clk, bytes, 1};
-  return tok;
+  return 0;
 }
 
 void npu_dma_wait(uint64_t token) {

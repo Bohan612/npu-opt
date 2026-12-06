@@ -76,6 +76,7 @@ static void registerNPUMatmulPipeline() {
         pm.addPass(mlir::createCanonicalizerPass());
         pm.addPass(mlir::createCSEPass());
         pm.addNestedPass<mlir::func::FuncOp>(mlir::npu::createLowerLinalgFillTransposePass());
+        pm.addNestedPass<mlir::func::FuncOp>(mlir::createConvertLinalgToLoopsPass());
         pm.addNestedPass<mlir::func::FuncOp>(mlir::npu::createConvertToNPUDialectPass());
         pm.addPass(mlir::memref::createExpandStridedMetadataPass());
         pm.addPass(mlir::createLowerAffinePass());
