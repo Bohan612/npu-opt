@@ -82,4 +82,18 @@ def NPU_VecReluOp : NPU_Op<"vec_relu", []> {
   let assemblyFormat = "$matrix_tile attr-dict `:` type($matrix_tile)";
 }
 
+// Initialize a vector in SRAM to zero
+// --- VPU Operations ---
+def NPU_VpuZeroOp : NPU_Op<"vpu_zero"> {
+  let summary = "Zero out a 1D vector in the VPU accumulator/SRAM.";
+  let arguments = (ins AnyMemRef:$dst, I64Attr:$vl);
+  let assemblyFormat = "$dst `,` $vl attr-dict `:` type($dst)";
+}
+
+def NPU_VpuMacOp : NPU_Op<"vpu_mac"> {
+  let summary = "Vector multiply-accumulate for depthwise convolution.";
+  let arguments = (ins AnyMemRef:$dst_acc, AnyMemRef:$lhs, AnyMemRef:$rhs, I64Attr:$vl);
+  let assemblyFormat = "$dst_acc `,` $lhs `,` $rhs `,` $vl attr-dict `:` type($dst_acc) `,` type($lhs) `,` type($rhs)";
+}
+
 #endif // NPU_OPS_TD

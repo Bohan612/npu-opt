@@ -177,6 +177,32 @@ extern void matmul_bias_relu(
     void* bias_alloc, void* bias_aligned, int64_t bias_offset, int64_t bias_size0, int64_t bias_stride0
 );
 
+// runtime/main.c
+
+// External quantization helpers (assuming you already have these from the MMA implementation)
+extern float f16_to_f32(uint16_t h);
+extern uint16_t f32_to_f16(float f);
+
+void npu_vpu_zero_f16(uint16_t* sram_dst, int64_t vl) {
+    for (int64_t i = 0; i < vl; ++i) {
+        sram_dst[i] = 0; // 0x0000 is 0.0 in f16
+    }
+}
+
+void npu_vpu_mac_f16(uint16_t* sram_acc, const uint16_t* sram_lhs, const uint16_t* sram_rhs, int64_t vl) {
+    // VPU hardware executes this loop in parallel across SIMD lanes
+    for (int64_t i = 0; i < vl; ++i) {
+        float acc = f16_to_f32(sram_acc[i]);
+        float a   = f16_to_f32(sram_lhs[i]);
+        float b   = f16_to_f32(sram_rhs[i]);
+        
+        acc += (a * b);
+        
+        sram_acc[i] = f32_to_f16(acc);
+    }
+}
+
+
 int main() {
     printf("Initializing NPU Memory buffers (128x128)...\n");
 

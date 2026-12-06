@@ -7,6 +7,7 @@ add_library(NPUPasses STATIC
   NPUPasses/PingPongDMAPipelining.cpp
   NPUPasses/TileMatmul.cpp
   NPUPasses/FuseEpilogue.cpp
+	NPUPasses/LowerDepthwiseToVPU.cpp
   NPUPasses/ConvertF32ToF16.cpp
 )
 

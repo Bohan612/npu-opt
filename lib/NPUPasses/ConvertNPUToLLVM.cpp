@@ -382,6 +382,60 @@ struct SRAMAllocToMallocPattern : public ConvertOpToLLVMPattern<memref::AllocOp>
   }
 };
 
+
+struct VpuZeroToLLVMPattern : public ConvertOpToLLVMPattern<npu::VpuZeroOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  LogicalResult matchAndRewrite(npu::VpuZeroOp op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto module = op->getParentOfType<ModuleOp>();
+    auto voidType = LLVM::LLVMVoidType::get(rewriter.getContext());
+    auto i64Type = rewriter.getI64Type();
+    auto flatPtrTy = LLVM::LLVMPointerType::get(rewriter.getContext(), 0);
+
+    MemRefDescriptor desc(adaptor.getDst());
+    Type elemTy = typeConverter->convertType(cast<MemRefType>(op.getDst().getType()).getElementType());
+    Value dstPtr = toDefaultAddrSpacePtr(rewriter, loc,
+        LLVM::GEPOp::create(rewriter, loc, desc.alignedPtr(rewriter, loc).getType(),
+                            elemTy, desc.alignedPtr(rewriter, loc),
+                            ValueRange{desc.offset(rewriter, loc)}));
+    Value vlVal = LLVM::ConstantOp::create(rewriter, loc, i64Type, rewriter.getI64IntegerAttr(op.getVl()));
+
+    auto fn = getOrInsertRuntimeFn(module, rewriter, "npu_vpu_zero_f16", voidType, {flatPtrTy, i64Type});
+    LLVM::CallOp::create(rewriter, loc, fn, ValueRange{dstPtr, vlVal});
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+struct VpuMacToLLVMPattern : public ConvertOpToLLVMPattern<npu::VpuMacOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  LogicalResult matchAndRewrite(npu::VpuMacOp op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto module = op->getParentOfType<ModuleOp>();
+    auto voidType = LLVM::LLVMVoidType::get(rewriter.getContext());
+    auto i64Type = rewriter.getI64Type();
+    auto flatPtrTy = LLVM::LLVMPointerType::get(rewriter.getContext(), 0);
+
+    auto getPtr = [&](Value origVal, Value adaptVal) {
+      MemRefDescriptor desc(adaptVal);
+      Type elemTy = typeConverter->convertType(cast<MemRefType>(origVal.getType()).getElementType());
+      return toDefaultAddrSpacePtr(rewriter, loc,
+          LLVM::GEPOp::create(rewriter, loc, desc.alignedPtr(rewriter, loc).getType(),
+                              elemTy, desc.alignedPtr(rewriter, loc),
+                              ValueRange{desc.offset(rewriter, loc)}));
+    };
+
+    Value accPtr = getPtr(op.getDstAcc(), adaptor.getDstAcc());
+    Value lhsPtr = getPtr(op.getLhs(), adaptor.getLhs());
+    Value rhsPtr = getPtr(op.getRhs(), adaptor.getRhs());
+    Value vlVal = LLVM::ConstantOp::create(rewriter, loc, i64Type, rewriter.getI64IntegerAttr(op.getVl()));
+
+    auto fn = getOrInsertRuntimeFn(module, rewriter, "npu_vpu_mac_f16", voidType, {flatPtrTy, flatPtrTy, flatPtrTy, i64Type});
+    LLVM::CallOp::create(rewriter, loc, fn, ValueRange{accPtr, lhsPtr, rhsPtr, vlVal});
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
 struct ConvertNPUToLLVMPass
     : public PassWrapper<ConvertNPUToLLVMPass, OperationPass<ModuleOp>> {
 public:
@@ -410,7 +464,7 @@ public:
     target.addIllegalDialect<npu::NPUDialect>();
 
     RewritePatternSet patterns(ctx);
-    patterns.add<DMALoadToLLVMPattern, DMALoad2DToLLVMPattern,
+    patterns.add<VpuZeroToLLVMPattern, VpuMacToLLVMPattern, DMALoadToLLVMPattern, DMALoad2DToLLVMPattern,
                  DMAStore2DToLLVMPattern, DMAWaitToLLVMPattern,
                  MMAToLLVMPattern, NPUVecAddToLLVMPattern,
                  NPUVecReluToLLVMPattern, LinalgMatmulToLLVMPattern,

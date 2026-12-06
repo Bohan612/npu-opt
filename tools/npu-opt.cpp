@@ -62,8 +62,10 @@ namespace mlir::npu {
   void registerLowerLinalgFillTransposePass();
   void registerConvertToNPUDialectPass();
   void registerConvertNPUToLLVMPass();
+  void registerLowerDepthwiseToVPUPass();
 }
 
+namespace mlir { namespace npu { std::unique_ptr<OperationPass<func::FuncOp>> createLowerDepthwiseToVPUPass(); } }
 static void registerNPUMatmulPipeline() {
   static mlir::PassPipelineRegistration<> reg(
       "npu-compile-pipeline",
@@ -71,6 +73,7 @@ static void registerNPUMatmulPipeline() {
       [](mlir::OpPassManager &pm) {
         pm.addPass(mlir::npu::createConvertF32ToF16Pass());
         pm.addNestedPass<mlir::func::FuncOp>(mlir::npu::createFuseEpiloguePass());
+        pm.addNestedPass<mlir::func::FuncOp>(mlir::npu::createLowerDepthwiseToVPUPass());
         pm.addNestedPass<mlir::func::FuncOp>(mlir::npu::createPingPongDMAPipeliningPass());
         pm.addNestedPass<mlir::func::FuncOp>(mlir::npu::createVectorizeMatmulPass(false));
         pm.addPass(mlir::createCanonicalizerPass());
