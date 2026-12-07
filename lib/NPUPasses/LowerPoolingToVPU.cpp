@@ -6,6 +6,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "NPU/NPUOps.h"
+#include "NPU/NPUDialect.h"
 
 using namespace mlir;
 
@@ -43,8 +44,12 @@ struct LowerTiledPoolingToVPUPattern : public OpRewritePattern<linalg::PoolingNh
     auto collapseTo1D = [&](Value val, ArrayRef<int64_t> currentShape) -> Value {
       SmallVector<ReassociationIndices> reassociation(1);
       for (size_t i = 0; i < currentShape.size(); ++i) reassociation[0].push_back(i);
+      
+      // Calculate total volume dynamically instead of hardcoding 16
+      int64_t totalElements = cast<MemRefType>(val.getType()).getNumElements();
+      
       // Clean, contiguous 1D SRAM type; no dynamic offset needed.
-      auto flatType = MemRefType::get({16}, cast<MemRefType>(val.getType()).getElementType(), MemRefLayoutAttrInterface{}, rewriter.getI32IntegerAttr(1));
+      auto flatType = MemRefType::get({totalElements}, cast<MemRefType>(val.getType()).getElementType(), MemRefLayoutAttrInterface{}, rewriter.getI32IntegerAttr(1));
       return memref::CollapseShapeOp::create(rewriter, loc, flatType, val, reassociation);
     };
 
@@ -80,7 +85,11 @@ struct TilePoolingPattern : public OpRewritePattern<linalg::PoolingNhwcMaxOp> {
 
 struct LowerPoolingToVPUPass : public PassWrapper<LowerPoolingToVPUPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerPoolingToVPUPass)
-  
+ 
+  void getDependentDialects(mlir::DialectRegistry &registry) const override {
+    registry.insert<mlir::npu::NPUDialect>();
+  }
+
   StringRef getArgument() const final { return "npu-lower-pooling-vpu"; }
   StringRef getDescription() const final { return "Lower Pooling NHWC Max to VPU MAX"; }
 
