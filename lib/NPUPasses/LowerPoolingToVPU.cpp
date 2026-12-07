@@ -28,8 +28,8 @@ struct LowerTiledPoolingToVPUPattern : public OpRewritePattern<linalg::PoolingNh
     auto copyToSRAM = [&](Value ddrVal, MemRefType ddrType) -> Value {
       auto sramType = MemRefType::get(ddrType.getShape(), ddrType.getElementType(), 
                                       MemRefLayoutAttrInterface{}, rewriter.getI32IntegerAttr(1));
-      Value sramAlloc = rewriter.create<memref::AllocOp>(loc, sramType);
-      rewriter.create<memref::CopyOp>(loc, ddrVal, sramAlloc);
+      Value sramAlloc = memref::AllocOp::create(rewriter, loc, sramType);
+      memref::CopyOp::create(rewriter, loc, ddrVal, sramAlloc);
       return sramAlloc;
     };
 
@@ -38,23 +38,23 @@ struct LowerTiledPoolingToVPUPattern : public OpRewritePattern<linalg::PoolingNh
     auto outputType = cast<MemRefType>(op.getDpsInitOperand(0)->get().getType());
     auto sramOutputType = MemRefType::get(outputType.getShape(), outputType.getElementType(), 
                                           MemRefLayoutAttrInterface{}, rewriter.getI32IntegerAttr(1));
-    Value sramOutputAlloc = rewriter.create<memref::AllocOp>(loc, sramOutputType);
-    rewriter.create<memref::CopyOp>(loc, op.getDpsInitOperand(0)->get(), sramOutputAlloc);
+    Value sramOutputAlloc = memref::AllocOp::create(rewriter, loc, sramOutputType);
+    memref::CopyOp::create(rewriter, loc, op.getDpsInitOperand(0)->get(), sramOutputAlloc);
 
     auto collapseTo1D = [&](Value val, ArrayRef<int64_t> currentShape) -> Value {
       SmallVector<ReassociationIndices> reassociation(1);
       for (size_t i = 0; i < currentShape.size(); ++i) reassociation[0].push_back(i);
       // Clean, contiguous 1D SRAM type; no dynamic offset needed.
       auto flatType = MemRefType::get({16}, cast<MemRefType>(val.getType()).getElementType(), MemRefLayoutAttrInterface{}, rewriter.getI32IntegerAttr(1));
-      return rewriter.create<memref::CollapseShapeOp>(loc, flatType, val, reassociation);
+      return memref::CollapseShapeOp::create(rewriter, loc, flatType, val, reassociation);
     };
 
     Value flatInput = collapseTo1D(sramInput, inputType.getShape());
     Value flatOutput = collapseTo1D(sramOutputAlloc, outputType.getShape());
 
-    rewriter.create<npu::VpuMaxOp>(loc, flatOutput, flatInput, rewriter.getI64IntegerAttr(16));
+    npu::VpuMaxOp::create(rewriter, loc, flatOutput, flatInput, rewriter.getI64IntegerAttr(16));
     
-    rewriter.create<memref::CopyOp>(loc, sramOutputAlloc, op.getDpsInitOperand(0)->get());
+    memref::CopyOp::create(rewriter, loc, sramOutputAlloc, op.getDpsInitOperand(0)->get());
     rewriter.eraseOp(op);
     return success();
   }

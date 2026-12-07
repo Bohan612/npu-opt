@@ -1,5 +1,4 @@
 #ifndef NPU_OPS_TD
-#ifndef NPU_OPS_TD
 #define NPU_OPS_TD
 
 include "NPU/NPUDialect.td"
