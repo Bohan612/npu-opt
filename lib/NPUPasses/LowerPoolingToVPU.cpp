@@ -18,8 +18,7 @@ struct LowerTiledPoolingToVPUPattern : public OpRewritePattern<linalg::PoolingNh
 
     auto inputType = cast<MemRefType>(op.getDpsInputOperand(0)->get().getType());
     
-    if (inputType.getShape().drop_back() != ArrayRef<int64_t>{1, 1, 1} ||
-        inputType.getShape().back() != 16) {
+    if (inputType.getShape().back() != 16) {
       return failure(); 
     }
 
