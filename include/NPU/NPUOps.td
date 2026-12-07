@@ -1,4 +1,5 @@
 #ifndef NPU_OPS_TD
+#ifndef NPU_OPS_TD
 #define NPU_OPS_TD
 
 include "NPU/NPUDialect.td"
@@ -94,6 +95,12 @@ def NPU_VpuMacOp : NPU_Op<"vpu_mac"> {
   let summary = "Vector multiply-accumulate for depthwise convolution.";
   let arguments = (ins AnyMemRef:$dst_acc, AnyMemRef:$lhs, AnyMemRef:$rhs, I64Attr:$vl);
   let assemblyFormat = "$dst_acc `,` $lhs `,` $rhs `,` $vl attr-dict `:` type($dst_acc) `,` type($lhs) `,` type($rhs)";
+}
+
+def NPU_VpuMaxOp : NPU_Op<"vpu_max"> {
+  let summary = "Vector max reduction / pooling operation for VPU.";
+  let arguments = (ins AnyMemRef:$dst_acc, AnyMemRef:$src, I64Attr:$vl);
+  let assemblyFormat = "$dst_acc `,` $src `,` $vl attr-dict `:` type($dst_acc) `,` type($src)";
 }
 
 #endif // NPU_OPS_TD
