@@ -259,6 +259,173 @@ static void emitAdd2D(OpBuilder &builder, Location loc, Value lhs, Value rhs,
       });
 }
 
+static std::vector<float> packConvWeightsOIHWToKC(const float *data,
+                                                  int64_t cOut, int64_t cIn,
+                                                  int64_t kh, int64_t kw) {
+  const int64_t kCols = cIn * kh * kw;
+  std::vector<float> packed(static_cast<size_t>(kCols * cOut), 0.0f);
+  for (int64_t oc = 0; oc < cOut; ++oc) {
+    for (int64_t ic = 0; ic < cIn; ++ic) {
+      for (int64_t r = 0; r < kh; ++r) {
+        for (int64_t c = 0; c < kw; ++c) {
+          int64_t kIdx = (ic * kh + r) * kw + c;
+          packed[static_cast<size_t>(kIdx * cOut + oc)] =
+              data[((oc * cIn + ic) * kh + r) * kw + c];
+        }
+      }
+    }
+  }
+  return packed;
+}
+
+static void emitImplicitIm2ColTile(
+    OpBuilder &b, Location loc, Value inp, Value colTile, Value m0,
+    int64_t tileM, int64_t mRows, int64_t n, int64_t cIn, int64_t hIn,
+    int64_t wIn, int64_t hOut, int64_t wOut, int64_t kh, int64_t kw,
+    ArrayRef<int64_t> strides, ArrayRef<int64_t> dilations,
+    ArrayRef<int64_t> pads, Type elemTy) {
+  Value c0 = arith::ConstantIndexOp::create(b, loc, 0);
+  Value c1 = arith::ConstantIndexOp::create(b, loc, 1);
+  Value cTileM = arith::ConstantIndexOp::create(b, loc, tileM);
+  Value cM = arith::ConstantIndexOp::create(b, loc, mRows);
+  Value cHOut = arith::ConstantIndexOp::create(b, loc, hOut);
+  Value cWOut = arith::ConstantIndexOp::create(b, loc, wOut);
+  Value cCIn = arith::ConstantIndexOp::create(b, loc, cIn);
+  Value cKH = arith::ConstantIndexOp::create(b, loc, kh);
+  Value cKW = arith::ConstantIndexOp::create(b, loc, kw);
+  Value cHIn = arith::ConstantIndexOp::create(b, loc, hIn);
+  Value cWIn = arith::ConstantIndexOp::create(b, loc, wIn);
+  Value cSH = arith::ConstantIndexOp::create(b, loc, strides[0]);
+  Value cSW = arith::ConstantIndexOp::create(b, loc, strides[1]);
+  Value cDH = arith::ConstantIndexOp::create(b, loc, dilations[0]);
+  Value cDW = arith::ConstantIndexOp::create(b, loc, dilations[1]);
+  Value cPH = arith::ConstantIndexOp::create(b, loc, pads[0]);
+  Value cPW = arith::ConstantIndexOp::create(b, loc, pads[1]);
+  Value zeroF = arith::ConstantOp::create(b, loc, elemTy,
+                                          b.getFloatAttr(elemTy, 0.0));
+
+  scf::ForOp::create(
+      b, loc, c0, cTileM, c1, ValueRange{},
+      [&](OpBuilder &b1, Location l1, Value tm, ValueRange) {
+        Value m = arith::AddIOp::create(b1, l1, m0, tm);
+        Value mValid =
+            arith::CmpIOp::create(b1, l1, arith::CmpIPredicate::slt, m, cM);
+        Value rem0 = arith::RemSIOp::create(b1, l1, m, cWOut);
+        Value tmp0 = arith::DivSIOp::create(b1, l1, m, cWOut);
+        Value wo = rem0;
+        Value ho = arith::RemSIOp::create(b1, l1, tmp0, cHOut);
+        Value ni = arith::DivSIOp::create(b1, l1, tmp0, cHOut);
+        Value ihBase = arith::SubIOp::create(
+            b1, l1, arith::MulIOp::create(b1, l1, ho, cSH), cPH);
+        Value iwBase = arith::SubIOp::create(
+            b1, l1, arith::MulIOp::create(b1, l1, wo, cSW), cPW);
+
+        scf::ForOp::create(
+            b1, l1, c0, cCIn, c1, ValueRange{},
+            [&](OpBuilder &b2, Location l2, Value ci, ValueRange) {
+              scf::ForOp::create(
+                  b2, l2, c0, cKH, c1, ValueRange{},
+                  [&](OpBuilder &b3, Location l3, Value kr, ValueRange) {
+                    Value ih = arith::AddIOp::create(
+                        b3, l3, ihBase,
+                        arith::MulIOp::create(b3, l3, kr, cDH));
+                    Value hOk = arith::AndIOp::create(
+                        b3, l3,
+                        arith::CmpIOp::create(b3, l3, arith::CmpIPredicate::sge,
+                                              ih, c0),
+                        arith::CmpIOp::create(b3, l3, arith::CmpIPredicate::slt,
+                                              ih, cHIn));
+                    Value ihSafe =
+                        arith::SelectOp::create(b3, l3, hOk, ih, c0);
+
+                    scf::ForOp::create(
+                        b3, l3, c0, cKW, c1, ValueRange{},
+                        [&](OpBuilder &b4, Location l4, Value kc, ValueRange) {
+                          Value iw = arith::AddIOp::create(
+                              b4, l4, iwBase,
+                              arith::MulIOp::create(b4, l4, kc, cDW));
+                          Value wOk = arith::AndIOp::create(
+                              b4, l4,
+                              arith::CmpIOp::create(b4, l4,
+                                                    arith::CmpIPredicate::sge,
+                                                    iw, c0),
+                              arith::CmpIOp::create(b4, l4,
+                                                    arith::CmpIPredicate::slt,
+                                                    iw, cWIn));
+                          Value iwSafe =
+                              arith::SelectOp::create(b4, l4, wOk, iw, c0);
+                          Value valid = arith::AndIOp::create(
+                              b4, l4, mValid,
+                              arith::AndIOp::create(b4, l4, hOk, wOk));
+                          Value loaded = memref::LoadOp::create(
+                              b4, l4, inp,
+                              ValueRange{ni, ci, ihSafe, iwSafe});
+                          Value val = arith::SelectOp::create(b4, l4, valid,
+                                                              loaded, zeroF);
+                          Value kIdx = arith::AddIOp::create(
+                              b4, l4,
+                              arith::MulIOp::create(
+                                  b4, l4,
+                                  arith::AddIOp::create(
+                                      b4, l4,
+                                      arith::MulIOp::create(b4, l4, ci, cKH),
+                                      kr),
+                                  cKW),
+                              kc);
+                          memref::StoreOp::create(b4, l4, val, colTile,
+                                                ValueRange{tm, kIdx});
+                          scf::YieldOp::create(b4, l4);
+                        });
+                    scf::YieldOp::create(b3, l3);
+                  });
+              scf::YieldOp::create(b2, l2);
+            });
+        scf::YieldOp::create(b1, l1);
+      });
+}
+
+static void emitStoreTileToNCHW(OpBuilder &b, Location loc, Value mmTile,
+                                Value out, Value m0, int64_t tileM,
+                                int64_t mRows, int64_t cOut, int64_t hOut,
+                                int64_t wOut) {
+  Value c0 = arith::ConstantIndexOp::create(b, loc, 0);
+  Value c1 = arith::ConstantIndexOp::create(b, loc, 1);
+  Value cTileM = arith::ConstantIndexOp::create(b, loc, tileM);
+  Value cM = arith::ConstantIndexOp::create(b, loc, mRows);
+  Value cCOut = arith::ConstantIndexOp::create(b, loc, cOut);
+  Value cHOut = arith::ConstantIndexOp::create(b, loc, hOut);
+  Value cWOut = arith::ConstantIndexOp::create(b, loc, wOut);
+
+  scf::ForOp::create(
+      b, loc, c0, cTileM, c1, ValueRange{},
+      [&](OpBuilder &b1, Location l1, Value tm, ValueRange) {
+        Value m = arith::AddIOp::create(b1, l1, m0, tm);
+        Value mValid =
+            arith::CmpIOp::create(b1, l1, arith::CmpIPredicate::slt, m, cM);
+        scf::IfOp::create(
+            b1, l1, mValid,
+            [&](OpBuilder &tb, Location tloc) {
+              Value rem0 = arith::RemSIOp::create(tb, tloc, m, cWOut);
+              Value tmp0 = arith::DivSIOp::create(tb, tloc, m, cWOut);
+              Value wo = rem0;
+              Value ho = arith::RemSIOp::create(tb, tloc, tmp0, cHOut);
+              Value ni = arith::DivSIOp::create(tb, tloc, tmp0, cHOut);
+              scf::ForOp::create(
+                  tb, tloc, c0, cCOut, c1, ValueRange{},
+                  [&](OpBuilder &b2, Location l2, Value oc, ValueRange) {
+                    Value v = memref::LoadOp::create(b2, l2, mmTile,
+                                                     ValueRange{tm, oc});
+                    memref::StoreOp::create(b2, l2, v, out,
+                                          ValueRange{ni, oc, ho, wo});
+                    scf::YieldOp::create(b2, l2);
+                  });
+              scf::YieldOp::create(tb, tloc);
+            },
+            nullptr);
+        scf::YieldOp::create(b1, l1);
+      });
+}
+
 static void emitRelu2D(OpBuilder &builder, Location loc, Value inp,
                        Value dst) {
   auto dstTy = cast<MemRefType>(dst.getType());
@@ -310,6 +477,13 @@ int main(int argc, char **argv) {
   std::unordered_set<std::string> initNames;
   std::unordered_map<std::string, memref::GlobalOp> globalMap;
   std::unordered_map<std::string, std::vector<int64_t>> shapeConstants;
+  std::unordered_set<std::string> convWeightNames;
+  for (const auto &node : graph.node()) {
+    if (node.op_type() == "Conv" && node.input_size() >= 2 &&
+        getIntAttr(node, "group", 1) == 1) {
+      convWeightNames.insert(node.input(1));
+    }
+  }
 
   OpBuilder modBuilder(&ctx);
   modBuilder.setInsertionPointToEnd(module->getBody());
@@ -340,9 +514,34 @@ int main(int argc, char **argv) {
     }
 
     std::string symName = sanitizeSymbolName(init.name());
+    MemRefType globMemTy = memTy;
+    DenseElementsAttr globAttr = attr;
+    if (convWeightNames.count(init.name()) && shape.size() == 4 &&
+        elemTy.isF32()) {
+      int64_t cOut = shape[0], cIn = shape[1], kh = shape[2], kw = shape[3];
+      int64_t kCols = cIn * kh * kw;
+      std::vector<float> rawFloats;
+      if (init.data_type() == onnx::TensorProto_DataType_FLOAT &&
+          !init.raw_data().empty()) {
+        rawFloats.resize(init.raw_data().size() / sizeof(float));
+        std::memcpy(rawFloats.data(), init.raw_data().data(),
+                     init.raw_data().size());
+      } else if (init.data_type() == onnx::TensorProto_DataType_FLOAT &&
+                 !init.float_data().empty()) {
+        rawFloats.assign(init.float_data().begin(), init.float_data().end());
+      }
+      if (static_cast<int64_t>(rawFloats.size()) == cOut * kCols) {
+        auto packed =
+            packConvWeightsOIHWToKC(rawFloats.data(), cOut, cIn, kh, kw);
+        globMemTy = MemRefType::get({kCols, cOut}, elemTy);
+        globAttr = DenseElementsAttr::get(
+            RankedTensorType::get({kCols, cOut}, elemTy),
+            llvm::ArrayRef<float>(packed));
+      }
+    }
     auto glob = memref::GlobalOp::create(
-        modBuilder, loc, symName, modBuilder.getStringAttr("private"), memTy,
-        attr, /*constant=*/true, /*alignment=*/IntegerAttr{});
+        modBuilder, loc, symName, modBuilder.getStringAttr("private"),
+        globMemTy, globAttr, /*constant=*/true, /*alignment=*/IntegerAttr{});
     globalMap[init.name()] = glob;
   }
 
@@ -565,8 +764,8 @@ int main(int argc, char **argv) {
       auto inpTy = cast<MemRefType>(inp.getType());
       auto wtTy = cast<MemRefType>(wt.getType());
       Type elemTy = inpTy.getElementType();
-      if (inpTy.getRank() != 4 || wtTy.getRank() != 4 || !elemTy.isF32()) {
-        std::cerr << "Conv currently expects 4D f32 NCHW input and weights\n";
+      if (inpTy.getRank() != 4 || !elemTy.isF32()) {
+        std::cerr << "Conv currently expects 4D f32 NCHW input\n";
         return 1;
       }
       std::vector<int64_t> pads(4, 0), strides(2, 1), dilations(2, 1);
@@ -579,109 +778,101 @@ int main(int argc, char **argv) {
           dilations.assign(attr.ints().begin(), attr.ints().begin() + 2);
       }
       if (getIntAttr(node, "group", 1) != 1) {
-        std::cerr << "Conv group != 1 not supported\n";
+        std::cerr << "Conv group != 1 not supported in this step\n";
         return 1;
       }
       int64_t n = inpTy.getDimSize(0), cIn = inpTy.getDimSize(1);
       int64_t hIn = inpTy.getDimSize(2), wIn = inpTy.getDimSize(3);
-      int64_t cOut = wtTy.getDimSize(0), kh = wtTy.getDimSize(2), kw = wtTy.getDimSize(3);
-      for (int64_t d : {n, cIn, hIn, wIn, cOut, kh, kw}) {
-        if (d < 0) {
-          std::cerr << "Conv im2col requires static dimensions\n";
-          return 1;
+      int64_t kh = getIntAttr(node, "kernel_shape_h", 0);
+      int64_t kw = getIntAttr(node, "kernel_shape_w", 0);
+      for (const auto &attr : node.attribute()) {
+        if (attr.name() == "kernel_shape" && attr.ints_size() >= 2) {
+          kh = attr.ints(0);
+          kw = attr.ints(1);
         }
       }
-      int64_t hOut = (hIn + pads[0] + pads[2] - dilations[0] * (kh - 1) - 1) / strides[0] + 1;
-      int64_t wOut = (wIn + pads[1] + pads[3] - dilations[1] * (kw - 1) - 1) / strides[1] + 1;
+      int64_t kCols = cIn * kh * kw;
+      int64_t cOut = 0;
+      Value wtMat = wt;
+      if (wtTy.getRank() == 2 && wtTy.getDimSize(0) == kCols) {
+        cOut = wtTy.getDimSize(1);
+      } else if (wtTy.getRank() == 4) {
+        cOut = wtTy.getDimSize(0);
+        if (kh == 0) kh = wtTy.getDimSize(2);
+        if (kw == 0) kw = wtTy.getDimSize(3);
+        kCols = cIn * kh * kw;
+        auto wtPermTy = MemRefType::get({cIn, kh, kw, cOut}, elemTy);
+        Value wtPerm = memref::AllocOp::create(builder, loc, wtPermTy);
+        MLIRContext *mctx = builder.getContext();
+        AffineMap permMap = AffineMap::get(
+            4, 0,
+            {builder.getAffineDimExpr(3), builder.getAffineDimExpr(0),
+             builder.getAffineDimExpr(1), builder.getAffineDimExpr(2)},
+            mctx);
+        AffineMap id4Map = builder.getMultiDimIdentityMap(4);
+        linalg::GenericOp::create(
+            builder, loc, TypeRange{}, ValueRange{wt}, ValueRange{wtPerm},
+            SmallVector<AffineMap>{permMap, id4Map},
+            SmallVector<utils::IteratorType>{
+                utils::IteratorType::parallel, utils::IteratorType::parallel,
+                utils::IteratorType::parallel, utils::IteratorType::parallel},
+            [&](OpBuilder &b, Location l, ValueRange args) {
+              linalg::YieldOp::create(b, l, args[0]);
+            });
+        auto wtMatTy = MemRefType::get({kCols, cOut}, elemTy);
+        wtMat = memref::CollapseShapeOp::create(
+            builder, loc, wtMatTy, wtPerm,
+            SmallVector<ReassociationIndices>{{0, 1, 2}, {3}});
+      } else {
+        std::cerr << "Conv unexpected weight memref shape\n";
+        return 1;
+      }
+
+      int64_t hOut =
+          (hIn + pads[0] + pads[2] - dilations[0] * (kh - 1) - 1) / strides[0] + 1;
+      int64_t wOut =
+          (wIn + pads[1] + pads[3] - dilations[1] * (kw - 1) - 1) / strides[1] + 1;
       if (hOut <= 0 || wOut <= 0) {
         std::cerr << "Conv produced non-positive output spatial dims\n";
         return 1;
       }
       int64_t mRows = n * hOut * wOut;
-      int64_t kCols = cIn * kh * kw;
-      auto colTy = MemRefType::get({mRows, kCols}, elemTy);
-      Value colBuf = memref::AllocOp::create(builder, loc, colTy);
-      Value zeroF = arith::ConstantOp::create(builder, loc, elemTy, builder.getFloatAttr(elemTy, 0.0));
-      linalg::FillOp::create(builder, loc, ValueRange{zeroF}, ValueRange{colBuf});
-      Value c0 = arith::ConstantIndexOp::create(builder, loc, 0);
-      Value c1 = arith::ConstantIndexOp::create(builder, loc, 1);
-      Value cN = arith::ConstantIndexOp::create(builder, loc, n);
-      Value cCIn = arith::ConstantIndexOp::create(builder, loc, cIn);
-      Value cHIn = arith::ConstantIndexOp::create(builder, loc, hIn);
-      Value cWIn = arith::ConstantIndexOp::create(builder, loc, wIn);
-      Value cHOut = arith::ConstantIndexOp::create(builder, loc, hOut);
-      Value cWOut = arith::ConstantIndexOp::create(builder, loc, wOut);
-      Value cKH = arith::ConstantIndexOp::create(builder, loc, kh);
-      Value cKW = arith::ConstantIndexOp::create(builder, loc, kw);
-      Value cStrideH = arith::ConstantIndexOp::create(builder, loc, strides[0]);
-      Value cStrideW = arith::ConstantIndexOp::create(builder, loc, strides[1]);
-      Value cDilH = arith::ConstantIndexOp::create(builder, loc, dilations[0]);
-      Value cDilW = arith::ConstantIndexOp::create(builder, loc, dilations[1]);
-      Value cPadH = arith::ConstantIndexOp::create(builder, loc, pads[0]);
-      Value cPadW = arith::ConstantIndexOp::create(builder, loc, pads[1]);
-      scf::ForOp::create(builder, loc, c0, cN, c1, ValueRange{}, [&](OpBuilder &b, Location l, Value ni, ValueRange) {
-        scf::ForOp::create(b, l, c0, cHOut, c1, ValueRange{}, [&](OpBuilder &b2, Location l2, Value ho, ValueRange) {
-          scf::ForOp::create(b2, l2, c0, cWOut, c1, ValueRange{}, [&](OpBuilder &b3, Location l3, Value wo, ValueRange) {
-            Value rowIdx = arith::AddIOp::create(b3, l3, arith::MulIOp::create(b3, l3, arith::AddIOp::create(b3, l3, arith::MulIOp::create(b3, l3, ni, cHOut), ho), cWOut), wo);
-            Value ihBase = arith::SubIOp::create(b3, l3, arith::MulIOp::create(b3, l3, ho, cStrideH), cPadH);
-            Value iwBase = arith::SubIOp::create(b3, l3, arith::MulIOp::create(b3, l3, wo, cStrideW), cPadW);
-            scf::ForOp::create(b3, l3, c0, cCIn, c1, ValueRange{}, [&](OpBuilder &b4, Location l4, Value ci, ValueRange) {
-              scf::ForOp::create(b4, l4, c0, cKH, c1, ValueRange{}, [&](OpBuilder &b5, Location l5, Value kRow, ValueRange) {
-                Value ih = arith::AddIOp::create(b5, l5, ihBase, arith::MulIOp::create(b5, l5, kRow, cDilH));
-                Value inBoundsH = arith::AndIOp::create(b5, l5, arith::CmpIOp::create(b5, l5, arith::CmpIPredicate::sge, ih, c0), arith::CmpIOp::create(b5, l5, arith::CmpIPredicate::slt, ih, cHIn));
-                scf::ForOp::create(b5, l5, c0, cKW, c1, ValueRange{}, [&](OpBuilder &b6, Location l6, Value kCol, ValueRange) {
-                  Value iw = arith::AddIOp::create(b6, l6, iwBase, arith::MulIOp::create(b6, l6, kCol, cDilW));
-                  Value inBoundsW = arith::AndIOp::create(b6, l6, arith::CmpIOp::create(b6, l6, arith::CmpIPredicate::sge, iw, c0), arith::CmpIOp::create(b6, l6, arith::CmpIPredicate::slt, iw, cWIn));
-                  Value inBounds = arith::AndIOp::create(b6, l6, inBoundsH, inBoundsW);
-                  Value colIdx = arith::AddIOp::create(b6, l6, arith::MulIOp::create(b6, l6, arith::AddIOp::create(b6, l6, arith::MulIOp::create(b6, l6, ci, cKH), kRow), cKW), kCol);
-                  scf::IfOp::create(b6, l6, inBounds, [&](OpBuilder &tb, Location tloc) {
-                    Value v = memref::LoadOp::create(tb, tloc, inp, ValueRange{ni, ci, ih, iw});
-                    memref::StoreOp::create(tb, tloc, v, colBuf, ValueRange{rowIdx, colIdx});
-                    scf::YieldOp::create(tb, tloc);
-                  }, nullptr);
-                  scf::YieldOp::create(b6, l6);
-                });
-                scf::YieldOp::create(b5, l5);
-              });
-              scf::YieldOp::create(b4, l4);
-            });
-            scf::YieldOp::create(b3, l3);
-          });
-          scf::YieldOp::create(b2, l2);
-        });
-        scf::YieldOp::create(b, l);
-      });
-      auto wtPermTy = MemRefType::get({cIn, kh, kw, cOut}, elemTy);
-      Value wtPerm = memref::AllocOp::create(builder, loc, wtPermTy);
-      MLIRContext *mctx = builder.getContext();
-      AffineMap permMap = AffineMap::get(4, 0, {builder.getAffineDimExpr(3), builder.getAffineDimExpr(0), builder.getAffineDimExpr(1), builder.getAffineDimExpr(2)}, mctx);
-      AffineMap id4Map = builder.getMultiDimIdentityMap(4);
-      linalg::GenericOp::create(builder, loc, TypeRange{}, ValueRange{wt}, ValueRange{wtPerm},
-          SmallVector<AffineMap>{permMap, id4Map},
-          SmallVector<utils::IteratorType>{utils::IteratorType::parallel, utils::IteratorType::parallel, utils::IteratorType::parallel, utils::IteratorType::parallel},
-          [&](OpBuilder &b, Location l, ValueRange args) { linalg::YieldOp::create(b, l, args[0]); });
-      auto wtMatTy = MemRefType::get({kCols, cOut}, elemTy);
-      Value wtMat = memref::CollapseShapeOp::create(builder, loc, wtMatTy, wtPerm, SmallVector<ReassociationIndices>{{0, 1, 2}, {3}});
-      auto mmOutTy = MemRefType::get({mRows, cOut}, elemTy);
-      Value mmOut = memref::AllocOp::create(builder, loc, mmOutTy);
-      linalg::FillOp::create(builder, loc, ValueRange{zeroF}, ValueRange{mmOut});
-      linalg::MatmulOp::create(builder, loc, ValueRange{colBuf, wtMat}, ValueRange{mmOut});
-      Value final2D = mmOut;
-      if (node.input_size() >= 3 && !node.input(2).empty()) {
-        Value bias = valueMap.at(node.input(2));
-        Value biasOut = memref::AllocOp::create(builder, loc, mmOutTy);
-        emitAdd2D(builder, loc, mmOut, bias, biasOut, 1.0f);
-        final2D = biasOut;
-      }
-      auto nhwcTy = MemRefType::get({n, hOut, wOut, cOut}, elemTy);
-      Value nhwcBuf = memref::ExpandShapeOp::create(builder, loc, nhwcTy, final2D, SmallVector<ReassociationIndices>{{0, 1, 2}, {3}});
+      const int64_t tileM = std::min<int64_t>(mRows, 16);
+
+      auto colTileTy = MemRefType::get({tileM, kCols}, elemTy);
+      Value colTile = memref::AllocOp::create(builder, loc, colTileTy);
+      auto mmTileTy = MemRefType::get({tileM, cOut}, elemTy);
+      Value mmTile = memref::AllocOp::create(builder, loc, mmTileTy);
       auto outTy = MemRefType::get({n, cOut, hOut, wOut}, elemTy);
       Value out = memref::AllocOp::create(builder, loc, outTy);
-      AffineMap nchwFromNhwc = AffineMap::get(4, 0, {builder.getAffineDimExpr(0), builder.getAffineDimExpr(2), builder.getAffineDimExpr(3), builder.getAffineDimExpr(1)}, mctx);
-      linalg::GenericOp::create(builder, loc, TypeRange{}, ValueRange{nhwcBuf}, ValueRange{out},
-          SmallVector<AffineMap>{nchwFromNhwc, id4Map},
-          SmallVector<utils::IteratorType>{utils::IteratorType::parallel, utils::IteratorType::parallel, utils::IteratorType::parallel, utils::IteratorType::parallel},
-          [&](OpBuilder &b, Location l, ValueRange args) { linalg::YieldOp::create(b, l, args[0]); });
+
+      Value c0 = arith::ConstantIndexOp::create(builder, loc, 0);
+      Value cTileM = arith::ConstantIndexOp::create(builder, loc, tileM);
+      Value cM = arith::ConstantIndexOp::create(builder, loc, mRows);
+      Value zeroF = arith::ConstantOp::create(builder, loc, elemTy,
+                                              builder.getFloatAttr(elemTy, 0.0));
+
+      scf::ForOp::create(
+          builder, loc, c0, cM, cTileM, ValueRange{},
+          [&](OpBuilder &b, Location l, Value m0, ValueRange) {
+            linalg::FillOp::create(b, l, ValueRange{zeroF}, ValueRange{colTile});
+            emitImplicitIm2ColTile(b, l, inp, colTile, m0, tileM, mRows, n, cIn,
+                                   hIn, wIn, hOut, wOut, kh, kw, strides,
+                                   dilations, pads, elemTy);
+            linalg::FillOp::create(b, l, ValueRange{zeroF}, ValueRange{mmTile});
+            linalg::MatmulOp::create(b, l, ValueRange{colTile, wtMat},
+                                     ValueRange{mmTile});
+            if (node.input_size() >= 3 && !node.input(2).empty()) {
+              Value bias = valueMap.at(node.input(2));
+              emitAdd2D(b, l, mmTile, bias, mmTile, 1.0f);
+            }
+            emitStoreTileToNCHW(b, l, mmTile, out, m0, tileM, mRows, cOut, hOut,
+                                hOut ? wOut : 0);
+            scf::YieldOp::create(b, l);
+          });
+
+      memref::DeallocOp::create(builder, loc, mmTile);
+      memref::DeallocOp::create(builder, loc, colTile);
       valueMap[node.output(0)] = out;
     } else {
       std::cerr << "Unsupported ONNX op: " << op << "\n";
