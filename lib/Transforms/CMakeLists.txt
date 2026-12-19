@@ -1,5 +1,6 @@
 add_library(GPUTransforms STATIC
   ConvertMatmulToGPU.cpp
+  GpuPadWorkgroupMemory.cpp
 )
 
 llvm_update_compile_flags(GPUTransforms)

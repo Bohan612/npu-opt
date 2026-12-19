@@ -64,6 +64,10 @@ namespace mlir::npu {
   void registerConvertNPUToLLVMPass();
   void registerLowerDepthwiseToVPUPass();
   void registerLowerPoolingToVPUPass();
+
+// Add these two lines:
+  std::unique_ptr<mlir::Pass> createGpuPadWorkgroupMemoryPass();
+  void registerGpuPadWorkgroupMemoryPass();
 }
 
 namespace mlir { namespace npu {
@@ -111,6 +115,12 @@ static void registerGPUMatmulPipeline() {
         pm.addPass(mlir::createGpuKernelOutliningPass());
 
         auto &gpuPm = pm.nest<mlir::gpu::GPUModuleOp>();
+	// 1. Pad 2D workgroup shared-memory allocations (+1/+2 cols) to avoid bank conflicts
+        gpuPm.addNestedPass<mlir::gpu::GPUFuncOp>(
+            mlir::npu::createGpuPadWorkgroupMemoryPass());
+        // 2. Lower the padded memref.subview stride metadata before ROCDL/LLVM conversion
+        gpuPm.addPass(mlir::memref::createExpandStridedMetadataPass());
+
         gpuPm.addNestedPass<mlir::gpu::GPUFuncOp>(mlir::createSCFToControlFlowPass());
         gpuPm.addPass(mlir::createConvertGpuOpsToROCDLOps(mlir::ConvertGpuOpsToROCDLOpsOptions{.arch = "gfx90a"}));
         gpuPm.addPass(mlir::createFinalizeMemRefToLLVMConversionPass());
@@ -179,6 +189,7 @@ int main(int argc, char **argv) {
   mlir::npu::registerConvertNPUToLLVMPass();
   mlir::npu::registerLowerDepthwiseToVPUPass();
   mlir::npu::registerLowerPoolingToVPUPass();
+  mlir::npu::registerGpuPadWorkgroupMemoryPass(); // <-- Add here
   
   registerGPUMatmulPipeline();
   registerNPUMatmulPipeline();
