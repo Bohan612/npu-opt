@@ -40,6 +40,7 @@ static int64_t dma_busy_cycles = 0;
 static int64_t mma_busy_cycles = 0;
 static int64_t vec_busy_cycles = 0;
 static int64_t total_flops     = 0;
+static int flash_mode          = 0;
 
 static void reset_sim(void) {
     dma_free_cycle = mma_free_cycle = vec_free_cycle = 0;
@@ -131,16 +132,39 @@ static void run_decode_step(int kv_len) {
             v_tiles_ready[t] = sim_dma(BATCH_SIZE * TILE_K * D_HEAD, kv_append);
 
         for (int q = 0; q < group_size; ++q) {
-            int64_t qk_done = qkv_done;
-            for (int t = 0; t < kv_tiles; ++t)
-                qk_done = max64(qk_done, sim_cube_gemv_tile(2LL * BATCH_SIZE * TILE_N * D_HEAD, q_done, k_tiles_ready[t]));
+            if (!flash_mode) {
+                int64_t qk_done = qkv_done;
+                for (int t = 0; t < kv_tiles; ++t)
+                    qk_done = max64(qk_done, sim_cube_gemv_tile(2LL * BATCH_SIZE * TILE_N * D_HEAD, q_done, k_tiles_ready[t]));
 
-            int64_t sm_done = sim_vec(BATCH_SIZE * kv_len, 4, qk_done);
+                int64_t sm_done = sim_vec(BATCH_SIZE * kv_len, 4, qk_done);
 
-            int64_t pv_done = sm_done;
-            for (int t = 0; t < kv_tiles; ++t)
-                pv_done = max64(pv_done, sim_cube_gemv_tile(2LL * BATCH_SIZE * TILE_K * D_HEAD, sm_done, v_tiles_ready[t]));
-            attn_done = max64(attn_done, pv_done);
+                int64_t pv_done = sm_done;
+                for (int t = 0; t < kv_tiles; ++t)
+                    pv_done = max64(pv_done, sim_cube_gemv_tile(2LL * BATCH_SIZE * TILE_K * D_HEAD, sm_done, v_tiles_ready[t]));
+                attn_done = max64(attn_done, pv_done);
+            } else {
+                // FlashAttention-style tiled online Softmax:
+                // pipeline QK^T -> online Softmax -> PV per KV tile
+                // Software-pipelined FlashAttention (1-tile lookahead):
+                // Issue QK^T(t+1) BEFORE PV(t) so online Softmax(t) overlaps with QK^T(t+1)
+                int64_t sm_prev = 0;
+                int64_t pv_done = qkv_done;
+                for (int t = 0; t < kv_tiles; ++t) {
+                    int64_t qk_t = sim_cube_gemv_tile(2LL * BATCH_SIZE * TILE_N * D_HEAD, q_done, k_tiles_ready[t]);
+                    int64_t sm_t = sim_vec(BATCH_SIZE * TILE_N, 4, qk_t);
+                    if (t > 0) {
+                        int64_t pv_prev = sim_cube_gemv_tile(2LL * BATCH_SIZE * TILE_K * D_HEAD, sm_prev, v_tiles_ready[t - 1]);
+                        pv_done = max64(pv_done, pv_prev);
+                    }
+                    sm_prev = sm_t;
+                }
+                if (kv_tiles > 0) {
+                    int64_t pv_last = sim_cube_gemv_tile(2LL * BATCH_SIZE * TILE_K * D_HEAD, sm_prev, v_tiles_ready[kv_tiles - 1]);
+                    pv_done = max64(pv_done, pv_last);
+                }
+                attn_done = max64(attn_done, pv_done);
+            }
         }
     }
 
@@ -161,7 +185,14 @@ static void run_decode_step(int kv_len) {
 }
 
 int main(int argc, char **argv) {
-    int kv_len = (argc > 1) ? atoi(argv[1]) : 64;
+    int kv_len = 64;
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i][0] == '-' && argv[i][1] == '-') {
+            flash_mode = 1;
+        } else {
+            kv_len = atoi(argv[i]);
+        }
+    }
     run_decode_step(kv_len);
 
     int64_t total_cycles = max64(max64(dma_free_cycle, mma_free_cycle), vec_free_cycle);
