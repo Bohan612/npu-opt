@@ -21,6 +21,12 @@
 
 #define D_MODEL 64
 #define N_HEADS 4
+#ifndef BATCH_SIZE
+#define BATCH_SIZE 1
+#endif
+#ifndef N_KV_HEADS
+#define N_KV_HEADS 4
+#endif
 #define D_HEAD  16
 #define D_FFN   256
 
@@ -82,12 +88,12 @@ static int64_t sim_gemv(int K, int N, int64_t act_ready, int64_t vec_ops_per_ele
         int64_t acc_ready = 0;
         for (int k = 0; k < tk; ++k) {
             int64_t w_ready = sim_dma(TILE_K * TILE_N, 0);
-            int64_t a_ready = (j == 0) ? sim_dma(TILE_K, act_ready) : act_ready;
-            // Useful FLOPs for M=1: 2 * 1 * TILE_K * TILE_N = 512
-            acc_ready = sim_cube_gemv_tile(2LL * TILE_K * TILE_N, a_ready, w_ready);
+            int64_t a_ready = (j == 0) ? sim_dma(BATCH_SIZE * TILE_K, act_ready) : act_ready;
+            // Useful FLOPs for B tokens in a single 16x16x16 tile: 2 * B * TILE_K * TILE_N
+            acc_ready = sim_cube_gemv_tile(2LL * BATCH_SIZE * TILE_K * TILE_N, a_ready, w_ready);
         }
         if (vec_ops_per_elem > 0)
-            last_done = max64(last_done, sim_vec(TILE_N, vec_ops_per_elem, acc_ready));
+            last_done = max64(last_done, sim_vec(BATCH_SIZE * TILE_N, vec_ops_per_elem, acc_ready));
         else
             last_done = max64(last_done, acc_ready);
     }
@@ -98,46 +104,51 @@ static void run_decode_step(int kv_len) {
     reset_sim();
 
     // 1. Pre-Attention RMSNorm (1 x d_model)
-    int64_t x_ready = sim_dma(D_MODEL, 0);
-    int64_t rms1_done = sim_vec(D_MODEL, 3, x_ready);
+    int64_t x_ready = sim_dma(BATCH_SIZE * D_MODEL, 0);
+    int64_t rms1_done = sim_vec(BATCH_SIZE * D_MODEL, 3, x_ready);
 
     // 2. Q, K, V projections (full weights loaded every step!)
     int64_t q_done = sim_gemv(D_MODEL, D_MODEL, rms1_done, 0);
-    int64_t k_done = sim_gemv(D_MODEL, D_MODEL, rms1_done, 0);
-    int64_t v_done = sim_gemv(D_MODEL, D_MODEL, rms1_done, 0);
+    int kv_dim = N_KV_HEADS * D_HEAD;
+    int64_t k_done = sim_gemv(D_MODEL, kv_dim, rms1_done, 0);
+    int64_t v_done = sim_gemv(D_MODEL, kv_dim, rms1_done, 0);
 
     // Append new K, V token to KV-cache in DDR
-    int64_t kv_append = max64(sim_dma(D_MODEL, k_done), sim_dma(D_MODEL, v_done));
+    int64_t kv_append = max64(sim_dma(BATCH_SIZE * kv_dim, k_done), sim_dma(BATCH_SIZE * kv_dim, v_done));
     int64_t qkv_done = max64(q_done, kv_append);
 
     // 3. Multi-Head Attention against growing KV cache [kv_len x d_head]
     int64_t attn_done = 0;
-    for (int h = 0; h < N_HEADS; ++h) {
-        // Load K-cache [kv_len x d_head] and compute Q * K^T -> [1 x kv_len]
-        int64_t qk_done = qkv_done;
-        int kv_tiles = (kv_len + TILE_N - 1) / TILE_N;
-        for (int t = 0; t < kv_tiles; ++t) {
-            int64_t k_tile = sim_dma(TILE_N * D_HEAD, kv_append);
-            qk_done = max64(qk_done, sim_cube_gemv_tile(2LL * TILE_N * D_HEAD, q_done, k_tile));
-        }
+    int group_size = N_HEADS / N_KV_HEADS;
+    int kv_tiles = (kv_len + TILE_N - 1) / TILE_N;
+    for (int g = 0; g < N_KV_HEADS; ++g) {
+        int64_t k_tiles_ready[128];
+        int64_t v_tiles_ready[128];
+        // Load K-cache and V-cache ONCE per KV group (shared across group_size Q heads)
+        for (int t = 0; t < kv_tiles; ++t)
+            k_tiles_ready[t] = sim_dma(BATCH_SIZE * TILE_N * D_HEAD, kv_append);
+        for (int t = 0; t < kv_tiles; ++t)
+            v_tiles_ready[t] = sim_dma(BATCH_SIZE * TILE_K * D_HEAD, kv_append);
 
-        // Softmax over [1 x kv_len]
-        int64_t sm_done = sim_vec(kv_len, 4, qk_done);
+        for (int q = 0; q < group_size; ++q) {
+            int64_t qk_done = qkv_done;
+            for (int t = 0; t < kv_tiles; ++t)
+                qk_done = max64(qk_done, sim_cube_gemv_tile(2LL * BATCH_SIZE * TILE_N * D_HEAD, q_done, k_tiles_ready[t]));
 
-        // Load V-cache [kv_len x d_head] and compute P * V -> [1 x d_head]
-        int64_t pv_done = sm_done;
-        for (int t = 0; t < kv_tiles; ++t) {
-            int64_t v_tile = sim_dma(TILE_K * D_HEAD, kv_append);
-            pv_done = max64(pv_done, sim_cube_gemv_tile(2LL * TILE_K * D_HEAD, sm_done, v_tile));
+            int64_t sm_done = sim_vec(BATCH_SIZE * kv_len, 4, qk_done);
+
+            int64_t pv_done = sm_done;
+            for (int t = 0; t < kv_tiles; ++t)
+                pv_done = max64(pv_done, sim_cube_gemv_tile(2LL * BATCH_SIZE * TILE_K * D_HEAD, sm_done, v_tiles_ready[t]));
+            attn_done = max64(attn_done, pv_done);
         }
-        attn_done = max64(attn_done, pv_done);
     }
 
     // 4. Output Projection + Residual Add 1
     int64_t res1_done = sim_gemv(D_MODEL, D_MODEL, attn_done, 1);
 
     // 5. Pre-FFN RMSNorm
-    int64_t rms2_done = sim_vec(D_MODEL, 3, res1_done);
+    int64_t rms2_done = sim_vec(BATCH_SIZE * D_MODEL, 3, res1_done);
 
     // 6. SwiGLU FFN: gate (SiLU) + up (Mul) + W_down (Residual Add 2)
     int64_t gate_done = sim_gemv(D_MODEL, D_FFN, rms2_done, 2);
@@ -146,7 +157,7 @@ static void run_decode_step(int kv_len) {
     int64_t res2_done = sim_gemv(D_FFN, D_MODEL, swiglu_done, 1);
 
     // Write output token back to DDR
-    sim_dma(D_MODEL, res2_done);
+    sim_dma(BATCH_SIZE * D_MODEL, res2_done);
 }
 
 int main(int argc, char **argv) {
