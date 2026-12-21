@@ -286,6 +286,149 @@ struct NPUVecReluToLLVMPattern : public ConvertOpToLLVMPattern<npu::VecReluOp> {
   }
 };
 
+struct NPUVecMulToLLVMPattern : public ConvertOpToLLVMPattern<npu::VecMulOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(npu::VecMulOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto module = op->getParentOfType<ModuleOp>();
+    auto voidType = LLVM::LLVMVoidType::get(rewriter.getContext());
+
+    MemRefDescriptor dstDesc(adaptor.getOperands()[0]);
+    auto dstMemRefType = cast<MemRefType>(op->getOperand(0).getType());
+    Type dstElemTy = typeConverter->convertType(dstMemRefType.getElementType());
+    Value dstPtr = LLVM::GEPOp::create(
+        rewriter, loc, dstDesc.alignedPtr(rewriter, loc).getType(), dstElemTy,
+        dstDesc.alignedPtr(rewriter, loc),
+        ValueRange{dstDesc.offset(rewriter, loc)});
+
+    MemRefDescriptor gateDesc(adaptor.getOperands()[1]);
+    auto gateMemRefType = cast<MemRefType>(op->getOperand(1).getType());
+    Type gateElemTy = typeConverter->convertType(gateMemRefType.getElementType());
+    Value gatePtr = LLVM::GEPOp::create(
+        rewriter, loc, gateDesc.alignedPtr(rewriter, loc).getType(), gateElemTy,
+        gateDesc.alignedPtr(rewriter, loc),
+        ValueRange{gateDesc.offset(rewriter, loc)});
+
+    auto fn = getOrInsertRuntimeFn(module, rewriter, "npu_vec_mul_c_harness",
+                                   voidType, {dstPtr.getType(), gatePtr.getType()});
+
+    LLVM::CallOp::create(rewriter, loc, fn, ValueRange{dstPtr, gatePtr});
+
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+struct NPUVecSiluToLLVMPattern : public ConvertOpToLLVMPattern<npu::VecSiluOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(npu::VecSiluOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto module = op->getParentOfType<ModuleOp>();
+    auto voidType = LLVM::LLVMVoidType::get(rewriter.getContext());
+
+    MemRefDescriptor tileDesc(adaptor.getOperands()[0]);
+    auto tileMemRefType = cast<MemRefType>(op->getOperand(0).getType());
+    Type tileElemTy = typeConverter->convertType(tileMemRefType.getElementType());
+
+    Value tilePtr = LLVM::GEPOp::create(
+        rewriter, loc, tileDesc.alignedPtr(rewriter, loc).getType(), tileElemTy,
+        tileDesc.alignedPtr(rewriter, loc),
+        ValueRange{tileDesc.offset(rewriter, loc)});
+
+    auto fn = getOrInsertRuntimeFn(module, rewriter, "npu_vec_silu_c_harness",
+                                   voidType, {tilePtr.getType()});
+
+    LLVM::CallOp::create(rewriter, loc, fn, ValueRange{tilePtr});
+
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+struct NPUVecSoftmaxToLLVMPattern : public ConvertOpToLLVMPattern<npu::VecSoftmaxOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(npu::VecSoftmaxOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto module = op->getParentOfType<ModuleOp>();
+    auto voidType = LLVM::LLVMVoidType::get(rewriter.getContext());
+    auto i64Type = rewriter.getI64Type();
+
+    MemRefDescriptor tileDesc(adaptor.getOperands()[0]);
+    auto tileMemRefType = cast<MemRefType>(op->getOperand(0).getType());
+    Type tileElemTy = typeConverter->convertType(tileMemRefType.getElementType());
+
+    Value tilePtr = LLVM::GEPOp::create(
+        rewriter, loc, tileDesc.alignedPtr(rewriter, loc).getType(), tileElemTy,
+        tileDesc.alignedPtr(rewriter, loc),
+        ValueRange{tileDesc.offset(rewriter, loc)});
+
+    Value colsVal = LLVM::ConstantOp::create(
+        rewriter, loc, i64Type, rewriter.getI64IntegerAttr(op.getCols()));
+
+    auto fn = getOrInsertRuntimeFn(module, rewriter, "npu_vec_softmax_c_harness",
+                                   voidType, {tilePtr.getType(), i64Type});
+
+    LLVM::CallOp::create(rewriter, loc, fn, ValueRange{tilePtr, colsVal});
+
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+struct NPUVecRMSNormToLLVMPattern : public ConvertOpToLLVMPattern<npu::VecRMSNormOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(npu::VecRMSNormOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto module = op->getParentOfType<ModuleOp>();
+    auto voidType = LLVM::LLVMVoidType::get(rewriter.getContext());
+    auto i64Type = rewriter.getI64Type();
+    auto f32Type = rewriter.getF32Type();
+
+    MemRefDescriptor tileDesc(adaptor.getOperands()[0]);
+    auto tileMemRefType = cast<MemRefType>(op->getOperand(0).getType());
+    Type tileElemTy = typeConverter->convertType(tileMemRefType.getElementType());
+    Value tilePtr = LLVM::GEPOp::create(
+        rewriter, loc, tileDesc.alignedPtr(rewriter, loc).getType(), tileElemTy,
+        tileDesc.alignedPtr(rewriter, loc),
+        ValueRange{tileDesc.offset(rewriter, loc)});
+
+    MemRefDescriptor gammaDesc(adaptor.getOperands()[1]);
+    auto gammaMemRefType = cast<MemRefType>(op->getOperand(1).getType());
+    Type gammaElemTy = typeConverter->convertType(gammaMemRefType.getElementType());
+    Value gammaPtr = LLVM::GEPOp::create(
+        rewriter, loc, gammaDesc.alignedPtr(rewriter, loc).getType(), gammaElemTy,
+        gammaDesc.alignedPtr(rewriter, loc),
+        ValueRange{gammaDesc.offset(rewriter, loc)});
+
+    Value colsVal = LLVM::ConstantOp::create(
+        rewriter, loc, i64Type, rewriter.getI64IntegerAttr(op.getCols()));
+    Value epsVal = LLVM::ConstantOp::create(
+        rewriter, loc, f32Type, op.getEpsAttr());
+
+    auto fn = getOrInsertRuntimeFn(
+        module, rewriter, "npu_vec_rmsnorm_c_harness", voidType,
+        {tilePtr.getType(), gammaPtr.getType(), i64Type, f32Type});
+
+    LLVM::CallOp::create(rewriter, loc, fn,
+                         ValueRange{tilePtr, gammaPtr, colsVal, epsVal});
+
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 struct LinalgMatmulToLLVMPattern : public ConvertOpToLLVMPattern<linalg::MatmulOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
 
@@ -529,7 +672,7 @@ public:
     target.addIllegalDialect<npu::NPUDialect>();
 
     RewritePatternSet patterns(ctx);
-    patterns.add<MemRefDMAStartToLLVMPattern, MemRefDMAWaitToLLVMPattern, VpuZeroToLLVMPattern, VpuMacToLLVMPattern, DMALoadToLLVMPattern, DMALoad2DToLLVMPattern, DMAStore2DToLLVMPattern, DMAWaitToLLVMPattern, MMAToLLVMPattern, NPUVecAddToLLVMPattern, NPUVecReluToLLVMPattern, LinalgMatmulToLLVMPattern, SRAMAllocToMallocPattern>(typeConverter);
+    patterns.add<MemRefDMAStartToLLVMPattern, MemRefDMAWaitToLLVMPattern, VpuZeroToLLVMPattern, VpuMacToLLVMPattern, DMALoadToLLVMPattern, DMALoad2DToLLVMPattern, DMAStore2DToLLVMPattern, DMAWaitToLLVMPattern, MMAToLLVMPattern, NPUVecAddToLLVMPattern, NPUVecReluToLLVMPattern, NPUVecMulToLLVMPattern, NPUVecSiluToLLVMPattern, NPUVecSoftmaxToLLVMPattern, NPUVecRMSNormToLLVMPattern, LinalgMatmulToLLVMPattern, SRAMAllocToMallocPattern>(typeConverter);
 
     if (failed(applyPartialConversion(module, target, std::move(patterns))))
       signalPassFailure();

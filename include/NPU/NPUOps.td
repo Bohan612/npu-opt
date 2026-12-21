@@ -82,6 +82,59 @@ def NPU_VecReluOp : NPU_Op<"vec_relu", []> {
   let assemblyFormat = "$matrix_tile attr-dict `:` type($matrix_tile)";
 }
 
+def NPU_VecMulOp : NPU_Op<"vec_mul", []> {
+  let summary = "NPU 16x16 elementwise vector multiplication (SwiGLU gate)";
+  let description = [{
+    Executes an elementwise in-place multiplication (dst *= gate) on two 16x16
+    FP16 matrix tiles in SRAM.
+  }];
+  let arguments = (ins
+    Arg<AnyMemRef, "the 16x16 SRAM dst/up tile (in/out)", [MemRead, MemWrite]>:$dst_tile,
+    Arg<AnyMemRef, "the 16x16 SRAM gate tile", [MemRead]>:$gate_tile
+  );
+  let assemblyFormat = "$dst_tile `,` $gate_tile attr-dict `:` type($dst_tile) `,` type($gate_tile)";
+}
+
+def NPU_VecSiluOp : NPU_Op<"vec_silu", []> {
+  let summary = "NPU 16x16 vector SiLU activation";
+  let description = [{
+    Applies an elementwise SiLU activation (x * sigmoid(x)) in-place on a 16x16
+    matrix tile in SRAM.
+  }];
+  let arguments = (ins
+    Arg<AnyMemRef, "the 16x16 SRAM matrix tile (in/out)", [MemRead, MemWrite]>:$matrix_tile
+  );
+  let assemblyFormat = "$matrix_tile attr-dict `:` type($matrix_tile)";
+}
+
+def NPU_VecSoftmaxOp : NPU_Op<"vec_softmax", []> {
+  let summary = "NPU row-wise vector Softmax";
+  let description = [{
+    Applies row-wise softmax (max-subtract, exp, sum, normalize) in-place on a
+    2D matrix tile in SRAM.
+  }];
+  let arguments = (ins
+    Arg<AnyMemRef, "the SRAM matrix tile (in/out)", [MemRead, MemWrite]>:$matrix_tile,
+    I64Attr:$cols
+  );
+  let assemblyFormat = "$matrix_tile `,` $cols attr-dict `:` type($matrix_tile)";
+}
+
+def NPU_VecRMSNormOp : NPU_Op<"vec_rmsnorm", []> {
+  let summary = "NPU row-wise vector RMSNorm";
+  let description = [{
+    Applies row-wise RMSNorm (x / sqrt(mean(x^2) + eps) * gamma) in-place on a
+    2D matrix tile in SRAM using a 1D gamma scale vector in SRAM.
+  }];
+  let arguments = (ins
+    Arg<AnyMemRef, "the SRAM matrix tile (in/out)", [MemRead, MemWrite]>:$matrix_tile,
+    Arg<AnyMemRef, "the 1D SRAM gamma scale vector", [MemRead]>:$gamma,
+    I64Attr:$cols,
+    F32Attr:$eps
+  );
+  let assemblyFormat = "$matrix_tile `,` $gamma `,` $cols `,` $eps attr-dict `:` type($matrix_tile) `,` type($gamma)";
+}
+
 // Initialize a vector in SRAM to zero
 // --- VPU Operations ---
 def NPU_VpuZeroOp : NPU_Op<"vpu_zero"> {
