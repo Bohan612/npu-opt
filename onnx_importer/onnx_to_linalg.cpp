@@ -431,10 +431,11 @@ static void emitRelu2D(OpBuilder &builder, Location loc, Value inp,
   auto dstTy = cast<MemRefType>(dst.getType());
   Type elemTy = dstTy.getElementType();
 
-  AffineMap m2d = builder.getMultiDimIdentityMap(2);
-  SmallVector<AffineMap> maps = {m2d, m2d};
-  SmallVector<utils::IteratorType> iterTypes = {
-      utils::IteratorType::parallel, utils::IteratorType::parallel};
+  int64_t rank = dstTy.getRank();
+  AffineMap idMap = builder.getMultiDimIdentityMap(rank);
+  SmallVector<AffineMap> maps = {idMap, idMap};
+  SmallVector<utils::IteratorType> iterTypes(rank,
+                                             utils::IteratorType::parallel);
 
   linalg::GenericOp::create(
       builder, loc, TypeRange{}, ValueRange{inp}, ValueRange{dst}, maps,
