@@ -185,6 +185,61 @@ struct DMAWaitToLLVMPattern : public ConvertOpToLLVMPattern<npu::DMAWaitOp> {
   }
 };
 
+struct EventSignalToLLVMPattern
+    : public ConvertOpToLLVMPattern<npu::EventSignalOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(npu::EventSignalOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto module = op->getParentOfType<ModuleOp>();
+    auto voidType = LLVM::LLVMVoidType::get(rewriter.getContext());
+    auto i64Type = rewriter.getI64Type();
+
+    int64_t eventId = op.getEventId().value_or(0);
+    Value eventIdVal = LLVM::ConstantOp::create(
+        rewriter, loc, i64Type, rewriter.getI64IntegerAttr(eventId));
+
+    auto fn = getOrInsertRuntimeFn(module, rewriter, "hw_event_signal",
+                                   voidType, {i64Type});
+    LLVM::CallOp::create(rewriter, loc, fn, ValueRange{eventIdVal});
+
+    // Replace the !npu.token SSA result with the lowered i64 event_id.
+    rewriter.replaceOp(op, eventIdVal);
+    return success();
+  }
+};
+
+struct EventWaitToLLVMPattern
+    : public ConvertOpToLLVMPattern<npu::EventWaitOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(npu::EventWaitOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto module = op->getParentOfType<ModuleOp>();
+    auto voidType = LLVM::LLVMVoidType::get(rewriter.getContext());
+    auto i64Type = rewriter.getI64Type();
+
+    Value eventIdVal;
+    if (auto id = op.getEventId()) {
+      eventIdVal = LLVM::ConstantOp::create(rewriter, loc, i64Type,
+                                            rewriter.getI64IntegerAttr(*id));
+    } else {
+      eventIdVal = adaptor.getToken();
+    }
+
+    auto fn = getOrInsertRuntimeFn(module, rewriter, "hw_event_wait", voidType,
+                                   {i64Type});
+    LLVM::CallOp::create(rewriter, loc, fn, ValueRange{eventIdVal});
+
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 struct MMAToLLVMPattern : public ConvertOpToLLVMPattern<npu::MMAOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
   LogicalResult matchAndRewrite(npu::MMAOp op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
@@ -672,7 +727,7 @@ public:
     target.addIllegalDialect<npu::NPUDialect>();
 
     RewritePatternSet patterns(ctx);
-    patterns.add<MemRefDMAStartToLLVMPattern, MemRefDMAWaitToLLVMPattern, VpuZeroToLLVMPattern, VpuMacToLLVMPattern, DMALoadToLLVMPattern, DMALoad2DToLLVMPattern, DMAStore2DToLLVMPattern, DMAWaitToLLVMPattern, MMAToLLVMPattern, NPUVecAddToLLVMPattern, NPUVecReluToLLVMPattern, NPUVecMulToLLVMPattern, NPUVecSiluToLLVMPattern, NPUVecSoftmaxToLLVMPattern, NPUVecRMSNormToLLVMPattern, LinalgMatmulToLLVMPattern, SRAMAllocToMallocPattern>(typeConverter);
+    patterns.add<MemRefDMAStartToLLVMPattern, MemRefDMAWaitToLLVMPattern, VpuZeroToLLVMPattern, VpuMacToLLVMPattern, DMALoadToLLVMPattern, DMALoad2DToLLVMPattern, DMAStore2DToLLVMPattern, DMAWaitToLLVMPattern, EventSignalToLLVMPattern, EventWaitToLLVMPattern, MMAToLLVMPattern, NPUVecAddToLLVMPattern, NPUVecReluToLLVMPattern, NPUVecMulToLLVMPattern, NPUVecSiluToLLVMPattern, NPUVecSoftmaxToLLVMPattern, NPUVecRMSNormToLLVMPattern, LinalgMatmulToLLVMPattern, SRAMAllocToMallocPattern>(typeConverter);
 
     if (failed(applyPartialConversion(module, target, std::move(patterns))))
       signalPassFailure();

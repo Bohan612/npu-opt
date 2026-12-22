@@ -156,3 +156,28 @@ def NPU_VpuMaxOp : NPU_Op<"vpu_max"> {
 }
 
 #endif // NPU_OPS_TD
+
+def NPU_EventSignalOp : NPU_Op<"event_signal", []> {
+  let summary = "Signal an asynchronous hardware event flag / semaphore";
+  let description = [{
+    Records completion of a producer engine stage (DMA, Cube MMA, or Vector ALU)
+    by returning an asynchronous `!npu.token`. An optional `event_id` attribute
+    is assigned later by the `--npu-assign-events` pass for target hardware.
+  }];
+  let arguments = (ins OptionalAttr<I64Attr>:$event_id);
+  let results = (outs NPU_TokenType:$token);
+  let assemblyFormat = "prop-dict attr-dict `:` type($token)";
+}
+
+def NPU_EventWaitOp : NPU_Op<"event_wait", []> {
+  let summary = "Wait on an asynchronous hardware event flag / semaphore";
+  let description = [{
+    Blocks the issuing engine queue until the producer associated with `$token`
+    signals completion. Generalizes `npu.dma_wait` across DMA, Cube, and Vector.
+  }];
+  let arguments = (ins
+    NPU_TokenType:$token,
+    OptionalAttr<I64Attr>:$event_id
+  );
+  let assemblyFormat = "$token prop-dict attr-dict `:` type($token)";
+}

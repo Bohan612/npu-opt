@@ -10,6 +10,7 @@ add_library(NPUPasses STATIC
   NPUPasses/LowerDepthwiseToVPU.cpp
   NPUPasses/LowerPoolingToVPU.cpp
   NPUPasses/ConvertF32ToF16.cpp
+  NPUPasses/AssignEvents.cpp
 )
 
 llvm_update_compile_flags(NPUPasses)
