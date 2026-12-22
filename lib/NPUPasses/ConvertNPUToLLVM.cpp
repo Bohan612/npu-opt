@@ -8,6 +8,7 @@
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Pass/Pass.h"
 
 using namespace mlir;
@@ -699,6 +700,82 @@ struct MemRefDMAWaitToLLVMPattern : public ConvertOpToLLVMPattern<memref::DmaWai
     return success();
   }
 };
+static bool hasNPUTokenType(TypeRange types) {
+  return llvm::any_of(types, [](Type t) { return isa<npu::TokenType>(t); });
+}
+
+struct SCFForTokenToI64Pattern : public ConvertOpToLLVMPattern<scf::ForOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(scf::ForOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!hasNPUTokenType(op.getResultTypes()) &&
+        !hasNPUTokenType(op.getInitArgs().getTypes()))
+      return failure();
+
+    Location loc = op.getLoc();
+    SmallVector<Value> newInitArgs;
+    for (auto [origInit, convInit] :
+         llvm::zip(op.getInitArgs(), adaptor.getInitArgs())) {
+      if (isa<npu::TokenType>(origInit.getType()))
+        newInitArgs.push_back(convInit);
+      else
+        newInitArgs.push_back(origInit);
+    }
+
+    auto newFor = scf::ForOp::create(
+        rewriter, loc, op.getLowerBound(), op.getUpperBound(), op.getStep(),
+        newInitArgs);
+    newFor->setAttrs(op->getAttrs());
+
+    Block *oldBody = op.getBody();
+    Block *newBody = newFor.getBody();
+    rewriter.inlineBlockBefore(oldBody, newBody, newBody->begin(),
+                               newBody->getArguments());
+    if (newBody->getOperations().size() > 1 &&
+        isa<scf::YieldOp>(newBody->back()) &&
+        newBody->back().getNumOperands() == 0) {
+      rewriter.eraseOp(&newBody->back());
+    }
+
+    TypeConverter::SignatureConversion sigConv(oldBody->getNumArguments());
+    for (auto [idx, arg] : llvm::enumerate(newBody->getArguments())) {
+      if (isa<npu::TokenType>(arg.getType()))
+        sigConv.addInputs(idx, rewriter.getI64Type());
+      else
+        sigConv.addInputs(idx, arg.getType());
+    }
+    rewriter.applySignatureConversion(newBody, sigConv);
+
+    rewriter.replaceOp(op, newFor.getResults());
+    return success();
+  }
+};
+
+struct SCFYieldTokenToI64Pattern : public ConvertOpToLLVMPattern<scf::YieldOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(scf::YieldOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!hasNPUTokenType(op.getOperandTypes()))
+      return failure();
+
+    SmallVector<Value> newOperands;
+    for (auto [origVal, convVal] :
+         llvm::zip(op.getOperands(), adaptor.getOperands())) {
+      if (isa<npu::TokenType>(origVal.getType()))
+        newOperands.push_back(convVal);
+      else
+        newOperands.push_back(origVal);
+    }
+
+    rewriter.replaceOpWithNewOp<scf::YieldOp>(op, newOperands);
+    return success();
+  }
+};
+
 struct ConvertNPUToLLVMPass
     : public PassWrapper<ConvertNPUToLLVMPass, OperationPass<ModuleOp>> {
 public:
@@ -710,7 +787,7 @@ public:
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<LLVM::LLVMDialect, npu::NPUDialect>();
+    registry.insert<LLVM::LLVMDialect, npu::NPUDialect, scf::SCFDialect>();
   }
 
   void runOnOperation() override {
@@ -725,9 +802,16 @@ public:
     LLVMConversionTarget target(*ctx);
     target.addLegalOp<ModuleOp>();
     target.addIllegalDialect<npu::NPUDialect>();
+    target.addDynamicallyLegalOp<scf::ForOp>([](scf::ForOp op) {
+      return !hasNPUTokenType(op.getResultTypes()) &&
+             !hasNPUTokenType(op.getInitArgs().getTypes());
+    });
+    target.addDynamicallyLegalOp<scf::YieldOp>([](scf::YieldOp op) {
+      return !hasNPUTokenType(op.getOperandTypes());
+    });
 
     RewritePatternSet patterns(ctx);
-    patterns.add<MemRefDMAStartToLLVMPattern, MemRefDMAWaitToLLVMPattern, VpuZeroToLLVMPattern, VpuMacToLLVMPattern, DMALoadToLLVMPattern, DMALoad2DToLLVMPattern, DMAStore2DToLLVMPattern, DMAWaitToLLVMPattern, EventSignalToLLVMPattern, EventWaitToLLVMPattern, MMAToLLVMPattern, NPUVecAddToLLVMPattern, NPUVecReluToLLVMPattern, NPUVecMulToLLVMPattern, NPUVecSiluToLLVMPattern, NPUVecSoftmaxToLLVMPattern, NPUVecRMSNormToLLVMPattern, LinalgMatmulToLLVMPattern, SRAMAllocToMallocPattern>(typeConverter);
+    patterns.add<SCFForTokenToI64Pattern, SCFYieldTokenToI64Pattern, MemRefDMAStartToLLVMPattern, MemRefDMAWaitToLLVMPattern, VpuZeroToLLVMPattern, VpuMacToLLVMPattern, DMALoadToLLVMPattern, DMALoad2DToLLVMPattern, DMAStore2DToLLVMPattern, DMAWaitToLLVMPattern, EventSignalToLLVMPattern, EventWaitToLLVMPattern, MMAToLLVMPattern, NPUVecAddToLLVMPattern, NPUVecReluToLLVMPattern, NPUVecMulToLLVMPattern, NPUVecSiluToLLVMPattern, NPUVecSoftmaxToLLVMPattern, NPUVecRMSNormToLLVMPattern, LinalgMatmulToLLVMPattern, SRAMAllocToMallocPattern>(typeConverter);
 
     if (failed(applyPartialConversion(module, target, std::move(patterns))))
       signalPassFailure();
