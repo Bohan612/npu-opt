@@ -3,21 +3,27 @@
 
 // PIPE-LABEL: func.func @swiglu_mlp_tile
 // PIPE:       npu.vec_rmsnorm
-// PIPE:       linalg.matmul
 // PIPE:       %[[E0:.*]] = npu.event_signal <event_id = 0>
+// PIPE:       npu.event_wait %[[E0]] <event_id = 0>
 // PIPE:       linalg.matmul
 // PIPE:       %[[E1:.*]] = npu.event_signal <event_id = 1>
-// PIPE:       npu.event_wait %[[E0]] <event_id = 0>
-// PIPE:       npu.vec_silu
-// PIPE:       npu.event_wait %[[E1]] <event_id = 1>
-// PIPE:       npu.vec_mul
-// PIPE:       %[[E2:.*]] = npu.event_signal <event_id = 2>
-// PIPE:       npu.event_wait %[[E2]] <event_id = 2>
 // PIPE:       linalg.matmul
+// PIPE:       %[[E2:.*]] = npu.event_signal <event_id = 2>
+// PIPE:       npu.event_wait %[[E1]] <event_id = 1>
+// PIPE:       npu.vec_silu
+// PIPE:       npu.event_wait %[[E2]] <event_id = 2>
+// PIPE:       npu.vec_mul
+// PIPE:       %[[E3:.*]] = npu.event_signal <event_id = 3>
+// PIPE:       npu.event_wait %[[E3]] <event_id = 3>
+// PIPE:       linalg.matmul
+// PIPE:       %[[E4:.*]] = npu.event_signal <event_id = 4>
+// PIPE:       npu.event_wait %[[E4]] <event_id = 4>
 // PIPE:       npu.vec_add
 
 // LLVM-LABEL: func.func @swiglu_mlp_tile
 // LLVM:       llvm.call @npu_vec_rmsnorm_c_harness
+// LLVM:       llvm.call @hw_event_signal(%{{.*}})
+// LLVM:       llvm.call @hw_event_wait(%{{.*}})
 // LLVM:       llvm.call @npu_cube_mma_c_harness
 // LLVM:       llvm.call @hw_event_signal(%{{.*}})
 // LLVM:       llvm.call @npu_cube_mma_c_harness
@@ -29,9 +35,10 @@
 // LLVM:       llvm.call @hw_event_signal(%{{.*}})
 // LLVM:       llvm.call @hw_event_wait(%{{.*}})
 // LLVM:       llvm.call @npu_cube_mma_c_harness
+// LLVM:       llvm.call @hw_event_signal(%{{.*}})
+// LLVM:       llvm.call @hw_event_wait(%{{.*}})
 // LLVM:       llvm.call @npu_vec_add_c_harness
 
-// Paste the body of /tmp/test_swiglu_mlp.mlir below here.
 func.func @swiglu_mlp_tile(%x: memref<16x16xf16, 1>,
                            %gamma: memref<16xf16, 1>,
                            %w_gate: memref<16x16xf16, 1>,

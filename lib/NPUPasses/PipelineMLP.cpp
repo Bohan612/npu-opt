@@ -14,13 +14,18 @@ namespace {
 /// on the Vector engine with up_proj on the Cube engine:
 ///
 ///   Before:
+///     [vec_rmsnorm(x, gamma)]
 ///     gate_proj(x, w_gate -> gate_buf)
 ///     up_proj(x, w_up -> up_buf)
 ///     vec_silu(gate_buf)
 ///     vec_mul(gate_buf, up_buf)
 ///     down_proj(gate_buf, w_down -> out)
+///     [vec_add(out, x)]
 ///
 ///   After:
+///     [vec_rmsnorm(x, gamma)]
+///     [%t_norm = npu.event_signal]
+///     [npu.event_wait %t_norm]
 ///     gate_proj(x, w_gate -> gate_buf)
 ///     %t_gate = npu.event_signal
 ///     up_proj(x, w_up -> up_buf)
@@ -32,6 +37,9 @@ namespace {
 ///     %t_mul = npu.event_signal
 ///     npu.event_wait %t_mul
 ///     down_proj(gate_buf, w_down -> out)
+///     [%t_down = npu.event_signal]
+///     [npu.event_wait %t_down]
+///     [vec_add(out, x)]
 struct PipelineMLPPass
     : public PassWrapper<PipelineMLPPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PipelineMLPPass)
@@ -89,7 +97,7 @@ struct PipelineMLPPass
         if (gateBuf == upBuf)
           continue;
 
-	if (siluOp->getOperand(0) != gateBuf)
+        if (siluOp->getOperand(0) != gateBuf)
           continue;
         if (mulOp->getOperand(0) != gateBuf || mulOp->getOperand(1) != upBuf)
           continue;
@@ -100,7 +108,17 @@ struct PipelineMLPPass
       for (auto &[gateOp, upOp, siluOp, mulOp, downOp] : matches) {
         Location loc = gateOp.getLoc();
 
-	// 1. Signal after gate_proj completes on Cube.
+        // 0. If preceded by vec_rmsnorm, signal Vector->Cube before gate_proj.
+        if (auto normOp =
+                dyn_cast_or_null<npu::VecRMSNormOp>(gateOp->getPrevNode())) {
+          builder.setInsertionPointAfter(normOp);
+          Value tNorm = npu::EventSignalOp::create(
+              builder, loc, tokenType, IntegerAttr{});
+          builder.setInsertionPoint(gateOp);
+          npu::EventWaitOp::create(builder, loc, tNorm, IntegerAttr{});
+        }
+
+        // 1. Signal after gate_proj completes on Cube.
         builder.setInsertionPointAfter(gateOp);
         Value tGate = npu::EventSignalOp::create(
             builder, loc, tokenType, IntegerAttr{});
@@ -124,6 +142,16 @@ struct PipelineMLPPass
             builder, loc, tokenType, IntegerAttr{});
         builder.setInsertionPoint(downOp);
         npu::EventWaitOp::create(builder, loc, tMul, IntegerAttr{});
+
+        // 5. If followed by vec_add, signal Cube->Vector after down_proj.
+        if (auto addOp =
+                dyn_cast_or_null<npu::VecAddOp>(downOp->getNextNode())) {
+          builder.setInsertionPointAfter(downOp);
+          Value tDown = npu::EventSignalOp::create(
+              builder, loc, tokenType, IntegerAttr{});
+          builder.setInsertionPoint(addOp);
+          npu::EventWaitOp::create(builder, loc, tDown, IntegerAttr{});
+        }
       }
     });
   }

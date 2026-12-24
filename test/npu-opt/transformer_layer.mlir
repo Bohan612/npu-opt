@@ -8,6 +8,8 @@
 // PIPE:       linalg.matmul
 // PIPE:       npu.vec_add
 // PIPE:       npu.vec_rmsnorm
+// PIPE:       %[[N:.*]] = npu.event_signal <event_id = {{[0-9]+}}>
+// PIPE:       npu.event_wait %[[N]] <event_id = {{[0-9]+}}>
 // PIPE:       linalg.matmul
 // PIPE:       %[[G:.*]] = npu.event_signal <event_id = {{[0-9]+}}>
 // PIPE:       linalg.matmul
@@ -19,6 +21,8 @@
 // PIPE:       %[[M:.*]] = npu.event_signal <event_id = {{[0-9]+}}>
 // PIPE:       npu.event_wait %[[M]] <event_id = {{[0-9]+}}>
 // PIPE:       linalg.matmul
+// PIPE:       %[[D:.*]] = npu.event_signal <event_id = {{[0-9]+}}>
+// PIPE:       npu.event_wait %[[D]] <event_id = {{[0-9]+}}>
 // PIPE:       npu.vec_add
 
 // LLVM-LABEL: func.func @transformer_layer_tile
@@ -28,6 +32,8 @@
 // LLVM:       llvm.call @npu_cube_mma_c_harness
 // LLVM:       llvm.call @npu_vec_add_c_harness
 // LLVM:       llvm.call @npu_vec_rmsnorm_c_harness
+// LLVM:       llvm.call @hw_event_signal
+// LLVM:       llvm.call @hw_event_wait
 // LLVM:       llvm.call @npu_cube_mma_c_harness
 // LLVM:       llvm.call @hw_event_signal
 // LLVM:       llvm.call @npu_cube_mma_c_harness
@@ -39,6 +45,8 @@
 // LLVM:       llvm.call @hw_event_signal
 // LLVM:       llvm.call @hw_event_wait
 // LLVM:       llvm.call @npu_cube_mma_c_harness
+// LLVM:       llvm.call @hw_event_signal
+// LLVM:       llvm.call @hw_event_wait
 // LLVM:       llvm.call @npu_vec_add_c_harness
 
 func.func @transformer_layer_tile(
