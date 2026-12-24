@@ -12,6 +12,7 @@ add_library(NPUPasses STATIC
   NPUPasses/ConvertF32ToF16.cpp
   NPUPasses/AssignEvents.cpp
   NPUPasses/PipelineAttention.cpp
+  NPUPasses/PipelineMLP.cpp
 )
 
 llvm_update_compile_flags(NPUPasses)

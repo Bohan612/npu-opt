@@ -65,7 +65,8 @@ namespace mlir::npu {
   void registerLowerDepthwiseToVPUPass();
   void registerLowerPoolingToVPUPass();
   void registerAssignEventsPass();
-void registerPipelineAttentionPass();
+  void registerPipelineAttentionPass();
+  void registerPipelineMLPPass();
 
 // Add these two lines:
   std::unique_ptr<mlir::Pass> createGpuPadWorkgroupMemoryPass();
@@ -194,6 +195,7 @@ int main(int argc, char **argv) {
   mlir::npu::registerGpuPadWorkgroupMemoryPass(); // <-- Add here
   mlir::npu::registerAssignEventsPass();
   mlir::npu::registerPipelineAttentionPass();
+  mlir::npu::registerPipelineMLPPass();
   
   registerGPUMatmulPipeline();
   registerNPUMatmulPipeline();
