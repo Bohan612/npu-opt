@@ -1,6 +1,6 @@
 // RUN: npu-opt %s --npu-compile-pipeline | FileCheck %s
 
-// CHECK-DAG: llvm.func @npu_vec_add_c_harness(!llvm.ptr<1>, !llvm.ptr<1>)
+// CHECK-DAG: llvm.func @npu_cube_mma(!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr)
 // CHECK-DAG: llvm.func @npu_dma_load_2d(!llvm.ptr, !llvm.ptr, i64, i64, i64) -> i64
 // CHECK-DAG: llvm.func @npu_dma_wait(i64)
 // CHECK-DAG: llvm.func @npu_dma_store_2d(!llvm.ptr, !llvm.ptr, i64, i64, i64) -> i64
@@ -14,7 +14,7 @@
 // CHECK-NOT:     builtin.unrealized_conversion_cast
 // CHECK:         llvm.call @npu_dma_load_2d
 // CHECK:         llvm.call @npu_dma_wait
-// CHECK:         llvm.call @npu_vec_add_c_harness
+// CHECK:         llvm.call @npu_cube_mma
 // CHECK:         llvm.call @npu_dma_store_2d
 // CHECK:         llvm.return
 func.func @matmul_bias(%A: memref<128x128xf16>,

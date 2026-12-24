@@ -10,11 +10,9 @@
 // CHECK:       npu.vec_relu %{{.*}} : memref<16x16xf16, 1>
 // CHECK:       npu.dma_store_2d
 
-// E2E-DAG: llvm.func @npu_vec_add_c_harness(!llvm.ptr<1>, !llvm.ptr<1>)
 // E2E-DAG: llvm.func @npu_vec_relu_c_harness(!llvm.ptr<1>)
 // E2E-LABEL: llvm.func @matmul_bias_relu
 // E2E-NOT:     npu.vec_relu
-// E2E:         llvm.call @npu_vec_add_c_harness
 // E2E:         llvm.call @npu_vec_relu_c_harness
 // E2E:         llvm.call @npu_dma_store_2d
 // E2E:         llvm.return

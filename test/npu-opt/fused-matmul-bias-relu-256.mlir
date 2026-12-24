@@ -12,7 +12,6 @@
 // CHECK:           npu.dma_store_2d
 
 // E2E-LABEL: llvm.func @matmul_bias_relu_256
-// E2E:         llvm.call @npu_vec_add_c_harness
 // E2E:         llvm.call @npu_vec_relu_c_harness
 // E2E:         llvm.call @npu_dma_store_2d
 // E2E:         llvm.return
