@@ -64,3 +64,21 @@ ninja check-npu-opt
 gcc main.c matmul_npu.o -o npu_simulator
 ./npu_simulator
 ~~~
+
+## Conv2D (`conv_graph`) Simulated NPU Roofline
+
+End-to-end lowering of `conv_only.mlir` (`im2col` + `linalg.matmul` -> ping-pong DMA + Cube MMA) benchmarked against `npu_baremetal_harness.c` via `bench_conv_mfu.c`:
+
+| DMA Bandwidth (`B/cycle`) | `total_cycles` | `dma_wait_stalls` | Cube Active (`cycles`) | Simulated MFU |
+| :--- | :---: | :---: | :---: | :---: |
+| **64** (baseline) | 96 | 87 (90.6%) | 9 | **9.37%** |
+| **256** (4x) | 30 | 21 (70.0%) | 9 | **30.00%** |
+| **512** (8x) | 24 | 15 (62.5%) | 9 | **37.50%** |
+
+Reproduce:
+```bash
+./build/tools/npu-opt /tmp/conv_only.mlir --npu-compile-pipeline \
+  | mlir-translate --mlir-to-llvmir \
+  | llc -filetype=obj -O2 -relocation-model=pic -o conv_kernel.o
+gcc -O2 -DNPU_PEAK_DMA_BYTES_PER_CYC=64 bench_conv_mfu.c npu_baremetal_harness.c conv_kernel.o kernel.o -o npu_conv_bench && ./npu_conv_bench
+```

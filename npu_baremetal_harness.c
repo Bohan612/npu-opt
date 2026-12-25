@@ -94,20 +94,137 @@ static uint16_t f32_to_f16(float val) {
   return res;
 }
 
+// ---------------------------------------------------------------------------
+// Simulated NPU Cycle Model & MFU Accounting
+// (Adjust peak rates to match your target NPU silicon parameters)
+// ---------------------------------------------------------------------------
+#ifndef NPU_PEAK_DMA_BYTES_PER_CYC
+#define NPU_PEAK_DMA_BYTES_PER_CYC 64u   // e.g. 64 B/cycle
+#endif
+#ifndef NPU_PEAK_CUBE_FLOPS_PER_CYC
+#define NPU_PEAK_CUBE_FLOPS_PER_CYC 8192u // e.g. 16x16x16 FP16 FMA = 8192 FLOPs/cycle
+#endif
+#ifndef NPU_PEAK_VEC_ELEMS_PER_CYC
+#define NPU_PEAK_VEC_ELEMS_PER_CYC 128u
+#endif
+#ifndef NPU_MAX_EVENTS
+#define NPU_MAX_EVENTS 16
+#endif
+
 static uint64_t g_dma_token = 1;
+static uint64_t g_t_dma = 0;
+static uint64_t g_t_cube = 0;
+static uint64_t g_t_vec = 0;
+static uint64_t g_dma_wait_stalls = 0;
+static uint64_t g_event_stalls = 0;
+static uint64_t g_useful_flops = 0;
+static uint64_t g_dma_bytes = 0;
+static uint64_t g_cube_calls = 0;
+
+static uint64_t g_dma_token_ready[256];
+static uint64_t g_event_ready[NPU_MAX_EVENTS];
+
+void npu_perf_reset(void) {
+  g_dma_token = 1;
+  g_t_dma = 0;
+  g_t_cube = 0;
+  g_t_vec = 0;
+  g_dma_wait_stalls = 0;
+  g_event_stalls = 0;
+  g_useful_flops = 0;
+  g_dma_bytes = 0;
+  g_cube_calls = 0;
+  bm_memset(g_dma_token_ready, 0, sizeof(g_dma_token_ready));
+  bm_memset(g_event_ready, 0, sizeof(g_event_ready));
+}
+
+static uint64_t ceil_div(uint64_t a, uint64_t b) {
+  return (a + b - 1u) / b;
+}
+
+uint64_t npu_perf_total_cycles(void) {
+  uint64_t m = g_t_dma;
+  if (g_t_cube > m) m = g_t_cube;
+  if (g_t_vec > m) m = g_t_vec;
+  return m;
+}
+
+// Returns MFU as basis points (0..10000, i.e. 5423 == 54.23%) so it works bare-metal
+uint64_t npu_perf_dma_stalls(void) { return g_dma_wait_stalls; }
+
+uint64_t npu_perf_mfu_bps(void) {
+  uint64_t total = npu_perf_total_cycles();
+  if (total == 0) return 0;
+  return (g_useful_flops * 10000u) / (total * NPU_PEAK_CUBE_FLOPS_PER_CYC);
+}
 
 // Matches: declare i64 @npu_dma_push(ptr, ptr addrspace(1), i64)
 uint64_t npu_dma_push(const void *src_ddr, void *dst_sram, int64_t num_bytes) {
   if (src_ddr && dst_sram && num_bytes > 0) {
     bm_memcpy(dst_sram, src_ddr, (size_t)num_bytes);
+    g_dma_bytes += (uint64_t)num_bytes;
+    g_t_dma += ceil_div((uint64_t)num_bytes, NPU_PEAK_DMA_BYTES_PER_CYC);
   }
-  return g_dma_token++;
+  uint64_t tok = g_dma_token++;
+  g_dma_token_ready[tok & 255u] = g_t_dma;
+#ifdef NPU_SERIALIZE_DMA
+  npu_dma_wait(tok);
+#endif
+  return tok;
+}
+
+// Matches: declare i64 @npu_dma_load_2d(ptr, ptr, i64, i64, i64)
+uint64_t npu_dma_load_2d(const void *src_ddr, void *dst_sram, int64_t rows, int64_t cols, int64_t stride) {
+  (void)stride;
+  int64_t bytes = rows * cols * 2; // fp16
+  if (src_ddr && dst_sram && bytes > 0) {
+    g_dma_bytes += (uint64_t)bytes;
+    g_t_dma += ceil_div((uint64_t)bytes, NPU_PEAK_DMA_BYTES_PER_CYC);
+  }
+  uint64_t tok = g_dma_token++;
+  g_dma_token_ready[tok & 255u] = g_t_dma;
+  return tok;
+}
+
+// Matches: declare i64 @npu_dma_store_2d(ptr, ptr, i64, i64, i64)
+uint64_t npu_dma_store_2d(const void *src_sram, void *dst_ddr, int64_t rows, int64_t cols, int64_t stride) {
+  (void)stride;
+  int64_t bytes = rows * cols * 2; // fp16
+  if (src_sram && dst_ddr && bytes > 0) {
+    g_dma_bytes += (uint64_t)bytes;
+    g_t_dma += ceil_div((uint64_t)bytes, NPU_PEAK_DMA_BYTES_PER_CYC);
+  }
+  uint64_t tok = g_dma_token++;
+  g_dma_token_ready[tok & 255u] = g_t_dma;
+  return tok;
 }
 
 // Matches: declare void @npu_dma_wait(i64)
 void npu_dma_wait(uint64_t token) {
-  (void)token;
+  uint64_t ready = g_dma_token_ready[token & 255u];
+  if (ready > g_t_cube) {
+    g_dma_wait_stalls += (ready - g_t_cube);
+    g_t_cube = ready;
+  }
   __asm__ volatile("" ::: "memory");
+}
+
+// Hardware event sync hooks (from --npu-assign-events)
+void hw_event_signal(int32_t event_id) {
+  if (event_id >= 0 && event_id < NPU_MAX_EVENTS) {
+    uint64_t now = npu_perf_total_cycles();
+    g_event_ready[event_id] = now;
+  }
+}
+
+void hw_event_wait(int32_t event_id) {
+  if (event_id >= 0 && event_id < NPU_MAX_EVENTS) {
+    uint64_t ready = g_event_ready[event_id];
+    uint64_t now = npu_perf_total_cycles();
+    if (ready > now) {
+      g_event_stalls += (ready - now);
+    }
+  }
 }
 
 void npu_cube_mma_impl(const uint16_t *a, const uint16_t *b, const uint16_t *c, uint16_t *out) {
@@ -120,6 +237,19 @@ void npu_cube_mma_impl(const uint16_t *a, const uint16_t *b, const uint16_t *c, 
       out[i * 16 + j] = f32_to_f16(acc);
     }
   }
+  const uint64_t flops = 2u * 16u * 16u * 16u;
+  g_useful_flops += flops;
+  g_cube_calls += 1u;
+  g_t_cube += ceil_div(flops, NPU_PEAK_CUBE_FLOPS_PER_CYC);
+}
+
+// Matches: declare void @npu_cube_mma(ptr, ptr, ptr, ptr)
+void npu_cube_mma(const uint16_t *a, const uint16_t *b, const uint16_t *c, uint16_t *out) {
+  (void)a; (void)b; (void)c; (void)out;
+  const uint64_t flops = 2u * 16u * 16u * 16u;
+  g_useful_flops += flops;
+  g_cube_calls += 1u;
+  g_t_cube += ceil_div(flops, NPU_PEAK_CUBE_FLOPS_PER_CYC);
 }
 
 extern void matmul_128x128x128_e2e(
@@ -132,6 +262,7 @@ static _Alignas(64) uint16_t B[128 * 128];
 _Alignas(64) uint16_t C[128 * 128];
 
 int baremetal_run(void) {
+  npu_perf_reset();
   bm_memset(C, 0, sizeof(C));
   uint16_t one_f16 = f32_to_f16(1.0f);
   for (int i = 0; i < 128 * 128; ++i) {
